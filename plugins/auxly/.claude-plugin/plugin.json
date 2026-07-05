@@ -1,7 +1,7 @@
 {
   "name": "auxly",
-  "description": "Auxly skill suite \u2014 simple and stable. Two skills: auxly-council (multi-model planning council \u2192 one vetted final-plan.md + a self-contained, branded plan.html you review in the browser; no server) and auxly-execute (Claude works the plan using its native todo list for live progress; no dashboard). Pure Python stdlib; no servers, no external deps.",
-  "version": "2.4.3",
+  "description": "Auxly skill suite \u2014 simple and stable. auxly-council (multi-model planning council \u2192 one vetted final-plan.md + a self-contained, branded plan.html you review in the browser; no server), auxly-execute (Claude works the plan using its native todo list for live progress; no dashboard), and the Auxly Memory skills (sync, status, max, recall, init, learn, forget, pending, bootstrap, remote-connect) for the local-first unified memory vault via the auxly-memory MCP server.",
+  "version": "2.5.0",
   "author": {
     "name": "Auxly"
   },
@@ -13,6 +13,7 @@
     "llm",
     "dashboard",
     "execution",
+    "memory",
     "auxly"
   ]
 }

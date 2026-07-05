@@ -1,8 +1,8 @@
 {
   "name": "auxly",
-  "description": "Auxly Council (multi-model bias-resistant planning → one vetted final-plan.md + a self-contained, branded plan.html you review in the browser; no server) + Auxly Execute (Claude works the plan using its native todo list for live progress; no dashboard). Simple and stable: Python stdlib only, no servers, no external deps.",
-  "version": "2.4.3",
+  "description": "Auxly Council (multi-model bias-resistant planning → one vetted final-plan.md + a self-contained, branded plan.html you review in the browser; no server) + Auxly Execute (Claude works the plan using its native todo list for live progress; no dashboard) + Auxly Memory skills (sync, status, max, recall, init, learn, forget, pending, bootstrap, remote-connect) for the local-first unified memory vault via the auxly-memory MCP server.",
+  "version": "2.5.0",
   "author": { "name": "Auxly" },
   "homepage": "https://github.com/Tzamun-Arabia-IT-Co/auxly-skills",
-  "keywords": ["planning", "council", "multi-agent", "llm", "dashboard", "execution", "auxly"]
+  "keywords": ["planning", "council", "multi-agent", "llm", "dashboard", "execution", "memory", "auxly"]
 }
