@@ -28,6 +28,8 @@ CMD_NAME_RE = re.compile(r"<command-name>/([^<]+)</command-name>")
 SKILL_MARKER_RE = re.compile(r'"name"\s*:\s*"Skill"')
 SKILL_INPUT_RE = re.compile(r'"skill"\s*:\s*"([^"]+)"')
 TIMESTAMP_RE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
+MCP_PLUGIN_RE = re.compile(r'"name"\s*:\s*"mcp__plugin_([^"_]+)_')
+SUBAGENT_PLUGIN_RE = re.compile(r'"subagent_type"\s*:\s*"([^":]+):')
 STRUCTURAL_KEYS = {"plugins", "repositories", "skills", "commands", "mcpServers"}
 SAFE_RE = re.compile(r"^[A-Za-z0-9_.:@/~<>+ -]{1,200}$")
 UNSAFE_NAME = "<unsafe name>"
@@ -352,10 +354,28 @@ def record_line(line, usage, last_used):
             last_used[name] = date
 
 
+def record_plugin_activity(line, activity):
+    """Count per-plugin MCP tool calls and subagent calls (names and counts only).
+
+    MCP tool names look like mcp__plugin_<plugin>_<server>__<tool>; the plugin
+    short name is the part between mcp__plugin_ and the next underscore (plugin
+    names may contain - but not _). Subagent calls carry <plugin>:<agent> in
+    "subagent_type"; bare types without a plugin prefix never count.
+    """
+    if "mcp__plugin_" in line:
+        for m in MCP_PLUGIN_RE.finditer(line):
+            entry = activity.setdefault(m.group(1), {"mcp": 0, "agents": 0})
+            entry["mcp"] += 1
+    if "subagent_type" in line:
+        for m in SUBAGENT_PLUGIN_RE.finditer(line):
+            entry = activity.setdefault(m.group(1), {"mcp": 0, "agents": 0})
+            entry["agents"] += 1
+
+
 def scan_usage(configs, days):
-    """Count Skill invocations per name from transcripts inside the window."""
+    """Count Skill invocations per name plus per-plugin MCP/subagent activity."""
     cutoff = time.time() - days * 86400
-    usage, last_used = {}, {}
+    usage, last_used, activity = {}, {}, {}
     for config in configs:
         projects_dir = Path(config) / "projects"
         if not projects_dir.is_dir():
@@ -371,11 +391,12 @@ def scan_usage(configs, days):
                     for line in handle:
                         try:
                             record_line(line, usage, last_used)
+                            record_plugin_activity(line, activity)
                         except (OSError, ValueError):
                             continue
             except OSError:
                 continue  # vanished or unreadable mid-scan
-    return usage, last_used
+    return usage, last_used, activity
 
 
 # --------------------------------------------------------------------------
@@ -634,8 +655,9 @@ def display_path(path, config_dirs):
     return p
 
 
-def unused_groups(loaded, config_dirs):
+def unused_groups(loaded, config_dirs, plugin_activity=None):
     """Group unused skills by location: config skills dir, commands dir, plugin, project/shared root."""
+    plugin_activity = plugin_activity or {}
     grouped = {}
     for rec in sorted([r for r in loaded if r["class"] == "unused"],
                       key=lambda r: (-r["description_chars"], r["name"])):
@@ -660,6 +682,9 @@ def unused_groups(loaded, config_dirs):
                     if p not in seen:
                         seen.append(p)
             g["provides"] = seen  # detection order: hooks, MCP servers, agents
+        if g["label"].startswith("plugin "):
+            act = plugin_activity.get(short_plugin_name(g["label"][7:]), {})
+            g["plugin_activity"] = {"mcp": act.get("mcp", 0), "agents": act.get("agents", 0)}
     return groups
 
 
@@ -798,10 +823,16 @@ def render_markdown(data, full=False):
     for pname, g in sorted(plug_unused.items(), key=lambda kv: -kv[1]["tokens"]):
         enabled = enabled_by_plugin.get(pname, [])
         in_use = sum(1 for r in enabled if r["class"] in ("used", "referenced"))
+        act = data["plugin_activity"].get(short_plugin_name(pname), {})
+        calls = act.get("mcp", 0) + act.get("agents", 0)
         if in_use:
             # disabling would also remove skills the user still runs: keep, just say so
             steps.append("- plugin %s: %d of %d skills unused, partly in use, keep"
                          % (safe(pname), g["count"], len(enabled)))
+        elif calls:
+            # its MCP server or subagents ran in the window: disabling would break them
+            steps.append("- plugin %s: %d unused skills, but its MCP server/agents were used %d times, keep"
+                         % (safe(pname), g["count"], calls))
         else:
             line = "- Disable plugin %s: %d unused skills, ~%d tokens/turn" % (safe(pname), g["count"], g["tokens"])
             if g.get("provides"):
@@ -814,7 +845,7 @@ def render_markdown(data, full=False):
         steps.append("- Remove %d duplicate copies: ~%d tokens/turn" % (extras["count"], extras["tokens"]))
     if not steps:
         steps.append("Nothing to offload: every loaded skill was used, referenced, or is the only copy.")
-    if len(steps) > 10:
+    if not full and len(steps) > 10:  # the cap is for the default report only
         steps = steps[:10] + ["- ...and %d more suggestions; run with --full for per-skill detail"
                               % (len(steps) - 10)]
     if shared:
@@ -896,7 +927,7 @@ def build(config_dirs=None, project_dirs=None, skills_roots=None, days=30, desc_
     flag_shared_sources(records)
     if find_links_flag:
         warnings += find_links(records, configs)
-    usage, last_used = scan_usage(configs, days)
+    usage, last_used, plugin_activity = scan_usage(configs, days)
     loaded, groups, hubs = analyze(records, usage, last_used, desc_limit)
     savings = sum(r["tokens"] for r in loaded
                   if r["class"] == "unused" or (r["class"] == "duplicate" and not r["keep"]))
@@ -918,11 +949,13 @@ def build(config_dirs=None, project_dirs=None, skills_roots=None, days=30, desc_
             "potential_savings_tokens": savings,
         },
         "class_totals": class_totals(records, loaded),
+        "plugin_activity": plugin_activity,
         "groups": [dict({"label": g["label"], "location": g["location"], "count": g["count"],
                          "tokens": g["tokens"]},
-                        **({"provides": g["provides"]} if "provides" in g else {}))
-                   for g in unused_groups(loaded, configs)],
-        "_unused_groups": unused_groups(loaded, configs),
+                        **({"provides": g["provides"]} if "provides" in g else {}),
+                        **({"plugin_activity": g["plugin_activity"]} if "plugin_activity" in g else {}))
+                   for g in unused_groups(loaded, configs, plugin_activity)],
+        "_unused_groups": unused_groups(loaded, configs, plugin_activity),
         "hubs": hubs,
         "skills": sorted(records, key=lambda r: (r["class"], r["name"], r["path"])),
         "duplicate_groups": [

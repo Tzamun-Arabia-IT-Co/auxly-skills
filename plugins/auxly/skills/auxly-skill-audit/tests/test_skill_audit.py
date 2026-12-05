@@ -223,9 +223,12 @@ def test_json_schema_keys_are_stable(env):
         keys = {"label", "location", "count", "tokens"}
         if group["label"].startswith("plugin "):
             keys.add("provides")
+            keys.add("plugin_activity")
             assert isinstance(group["provides"], list)
+            assert set(group["plugin_activity"]) == {"mcp", "agents"}
         assert set(group) == keys
         assert os.path.isabs(group["location"])  # JSON keeps absolute paths
+    assert data["plugin_activity"] == {}  # fixture has no MCP or subagent lines
 
 
 def test_shared_source_flag(env):
@@ -629,3 +632,81 @@ def test_unsafe_path_suppresses_offload_command(tmp_path, capsys):
     sa.main(["--config-dir", str(cfg), "--project-dir", str(proj), "--json"])
     data = json.loads(capsys.readouterr().out)
     assert by_name(data)["okskill"]["unsafe_name"] is False  # the name itself is safe
+
+
+# --------------------------------------------------------------------------
+# plugin activity beyond skills: MCP tool calls and subagent calls keep a
+# plugin off the disable list; --full lists every Next step, default caps
+# --------------------------------------------------------------------------
+
+
+def _mcp_use(plugin, server="srv", tool="do"):
+    return json.dumps({"type": "assistant", "timestamp": "2026-12-05T00:00:00Z",
+                       "message": {"content": [
+                           {"type": "tool_use", "id": "m",
+                            "name": "mcp__plugin_%s_%s__%s" % (plugin, server, tool),
+                            "input": {"query": "x"}}]}})
+
+
+def _subagent_use(plugin_agent):
+    return json.dumps({"type": "assistant", "timestamp": "2026-12-05T00:00:00Z",
+                       "message": {"content": [
+                           {"type": "tool_use", "id": "a", "name": "Agent",
+                            "input": {"subagent_type": plugin_agent, "prompt": "x"}}]}})
+
+
+def test_mcp_activity_keeps_plugin_off_disable_list(env, tmp_path, capsys):
+    _register_plugin(env, "netplug", skills=("n1",))
+    with env["session"].open("a", encoding="utf-8") as handle:
+        handle.write(_mcp_use("netplug") + "\n")
+        handle.write(_mcp_use("netplug", server="other") + "\n")
+    args = ["--config-dir", str(env["cfg"]), "--project-dir", str(env["proj"])]
+    out_file = tmp_path / "audit.json"
+    sa.main(args + ["--json", "--out", str(out_file)])
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["plugin_activity"] == {"netplug": {"mcp": 2, "agents": 0}}
+    group = [g for g in data["groups"] if g["label"] == "plugin netplug@mk"][0]
+    assert group["plugin_activity"] == {"mcp": 2, "agents": 0}
+    sa.main(args)
+    out = capsys.readouterr().out
+    assert "Disable plugin netplug@mk" not in out
+    assert "- plugin netplug@mk: 1 unused skills, but its MCP server/agents were used 2 times, keep" in out
+    unused = out.split("## Unused by location\n", 1)[1].split("\n## ", 1)[0]
+    assert "### plugin netplug@mk (1 skill" in unused and "`netplug:n1`" in unused
+    act = {}
+    sa.record_plugin_activity('{"name": "mcp__plugin_my-plug_srv__t"}', act)
+    assert act == {"my-plug": {"mcp": 1, "agents": 0}}  # hyphens kept, plugin stops at underscore
+
+
+def test_subagent_activity_keeps_plugin_off_disable_list(env, capsys):
+    _register_plugin(env, "agentplug", skills=("a1",))
+    with env["session"].open("a", encoding="utf-8") as handle:
+        handle.write(_subagent_use("agentplug:reviewer") + "\n")
+    sa.main(["--config-dir", str(env["cfg"]), "--project-dir", str(env["proj"])])
+    out = capsys.readouterr().out
+    assert "Disable plugin agentplug@mk" not in out
+    assert "- plugin agentplug@mk: 1 unused skills, but its MCP server/agents were used 1 times, keep" in out
+    act = {}
+    sa.record_plugin_activity('{"subagent_type": "Explore"}', act)  # no plugin prefix: not counted
+    assert act == {}
+
+
+def test_full_next_steps_uncapped_default_capped(env, capsys):
+    for i in range(1, 11):
+        _register_plugin(env, "plug%02d" % i, skills=("s1",))
+    args = ["--config-dir", str(env["cfg"]), "--project-dir", str(env["proj"])]
+    sa.main(args)
+    default = capsys.readouterr().out
+    # 13 suggestions (10 plugins + myplug partly used + the config skills offload
+    # + the duplicate copies): default keeps only the first 10
+    assert default.count("- Disable plugin plug") == 10
+    assert "- Offload " not in default
+    assert "...and 3 more suggestions; run with --full for per-skill detail" in default
+    sa.main(args + ["--full"])
+    full = capsys.readouterr().out
+    assert "more suggestions" not in full
+    assert "- plugin myplug@src: 1 of 2 skills unused, partly in use, keep" in full
+    assert "- Remove 1 duplicate copies" in full
+    for i in range(1, 11):
+        assert "- Disable plugin plug%02d@mk" % i in full
+    assert "- Offload " in full

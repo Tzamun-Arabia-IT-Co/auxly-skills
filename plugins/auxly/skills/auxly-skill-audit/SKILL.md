@@ -39,8 +39,11 @@ Flags: `--config-dir DIR` (repeatable, one per Claude account/profile), `--proje
    plugin is only offered for disabling when NONE of its enabled skills or commands are used or
    referenced; a partly used plugin instead gets a "partly in use, keep" line, and a disable line
    ends with what else the plugin provides (hooks, MCP servers, agents) because disabling removes
-   those too. If the user wants every row and per-skill commands, offer `--full --out FILE` and
-   point them at the file or paste a section.
+   those too. Plugin activity counts MCP tool calls and subagent calls too, not just skill runs:
+   a plugin whose MCP server was called, or whose subagents ran, in the window is in use even when
+   none of its skills were, and gets a "keep" line instead of a disable offer. If the user wants
+   every row and per-skill commands, offer `--full --out FILE` and point them at the file or paste
+   a section. With `--full` the Next steps list is not capped; the default report caps at 10 lines.
 4. v1/v2 moves nothing: give the user the exact commands (below) and let them run them.
 5. Never treat "unused in Claude" as "unused everywhere". Usage in non-Claude tools is not visible
    in Claude transcripts, and a shared source (files outside the config dir, or symlinked into other
@@ -87,7 +90,8 @@ every turn.
 
 - A plugin skill: disable the whole plugin (skills live inside the plugin install). Only suggest
   this when the report's Next steps offer the disable, i.e. nothing of that plugin is used or
-  referenced. Disabling also removes the plugin's hooks, MCP servers and agents, when it has them.
+  referenced, and its MCP servers and subagents were never called (that activity counts as use).
+  Disabling also removes the plugin's hooks, MCP servers and agents, when it has them.
 
   ```text
   # in Claude Code: /plugin -> disable <name>
