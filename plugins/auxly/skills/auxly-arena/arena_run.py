@@ -282,14 +282,19 @@ def family_map(state, roster=None):
     return fams
 
 
-def bracket(root, *args, cwd=None):
-    r = subprocess.run([sys.executable, BRACKET] + [str(a) for a in args],
-                       cwd=cwd or root, capture_output=True, text=True)
+def bracket(root, *args, cwd=None, dir=None):
+    """Run bracket.py. dir, when given, is passed as --dir after the
+    subcommand, so every call is pinned to the run dir auto_loop resolved and
+    a repointed .arena/LATEST can never switch this runner to another run."""
+    argv = [sys.executable, BRACKET] + [str(a) for a in args]
+    if dir is not None:
+        argv += ["--dir", dir]
+    r = subprocess.run(argv, cwd=cwd or root, capture_output=True, text=True)
     return r
 
 
-def bracket_ok(root, *args):
-    r = bracket(root, *args)
+def bracket_ok(root, *args, dir=None):
+    r = bracket(root, *args, dir=dir)
     if r.returncode != 0:
         raise ArenaRunError("bracket.py %s failed:\n%s%s"
                             % (" ".join(map(str, args)), r.stdout, r.stderr))
@@ -349,9 +354,8 @@ def save_meta(run_dir, meta):
     names = sorted(eng) if isinstance(eng, dict) else [str(n) for n in (eng or [])]
     doc = {"data": meta.get("data"), "no_jev": bool(meta.get("no_jev")),
            "max_parallel": meta.get("max_parallel"), "engines": names}
-    with open(os.path.join(run_dir, META_FILE), "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=1)
-        fh.write("\n")
+    path = safe_target(run_dir, os.path.join(run_dir, META_FILE))
+    atomic_write(path, json.dumps(doc, indent=1) + "\n")
 
 
 def load_writers(run_dir):
@@ -370,9 +374,65 @@ def load_writers(run_dir):
 
 
 def save_writers(run_dir, writers):
-    with open(os.path.join(run_dir, "writers.json"), "w", encoding="utf-8") as fh:
-        json.dump(writers, fh, indent=1)
-        fh.write("\n")
+    path = safe_target(run_dir, os.path.join(run_dir, "writers.json"))
+    atomic_write(path, json.dumps(writers, indent=1) + "\n")
+
+
+# ------------------------------------------------------------- safe writes
+# Engines run inside the run dir and can swap any path there for a symlink
+# (dangling included) between two runner steps. Every write the runner makes
+# inside the run dir checks its target with safe_target first and replaces
+# whole files with atomic_write, so a planted symlink gets an error, never a
+# write through it to wherever it points.
+
+def safe_target(run_dir, path):
+    """Vet a write target inside the run dir and return it. Refuse (raise)
+    when path itself is a symlink, dangling included, or when its parent
+    resolves outside the run dir; check every existing ancestor between the
+    parent and run_dir the same way, then create missing parent dirs."""
+    run = os.path.realpath(run_dir)
+    p = os.path.abspath(path)
+    if os.path.islink(p):
+        raise ArenaRunError(
+            "refusing to write %s: it is a symlink planted inside the run dir" % path)
+    if os.path.realpath(p) == run:         # the run dir itself is its own valid parent
+        return p
+    anc = os.path.dirname(p)
+    while True:
+        if os.path.islink(anc):
+            raise ArenaRunError(
+                "refusing to write %s: %s is a symlink planted inside the run dir"
+                % (path, anc))
+        real = os.path.realpath(anc)
+        if real == run:
+            break
+        if not real.startswith(run + os.sep):
+            raise ArenaRunError("refusing to write %s: it resolves outside the run dir %s"
+                                % (path, run_dir))
+        up = os.path.dirname(anc)
+        if up == anc:
+            break                       # reached the root; containment above caught it
+        anc = up
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    return p
+
+
+def atomic_write(path, text):
+    """Write text via a temp file in the same directory and os.replace: the
+    final rename swaps the whole file in, so a planted symlink at path is
+    replaced rather than followed and no reader sees a half-written file."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                               prefix=".arena-tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ------------------------------------------------------- control file hashes
@@ -385,11 +445,22 @@ CONTROLS = ("arena.json", "writers.json", META_FILE)
 
 
 def file_hash(path):
+    """SHA-256 of the file at path, None when it is missing. lstat first: a
+    symlink (dangling included) or an entry that cannot be opened must never
+    hash like a missing file, or a planted control file would pass as absent."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return "unstatable:%d" % e.errno
+    if os.path.islink(path):
+        return "symlink:%d:%d" % (st.st_ino, st.st_mtime_ns)
     try:
         with open(path, "rb") as fh:
             return hashlib.sha256(fh.read()).hexdigest()
-    except OSError:
-        return None
+    except OSError as e:
+        return "unreadable:%d" % e.errno
 
 
 def snap_controls(run_dir, hashes):
@@ -527,7 +598,7 @@ class Attempt:
         self.log = os.path.join(run_dir, "logs", "%s.%s.%d.log" % (job["id"], eng["name"], n))
 
     def run(self, env_base):
-        os.makedirs(os.path.dirname(self.log), exist_ok=True)
+        safe_target(self.run_dir, self.log)    # refuses a planted logs symlink
         bad = [p for p in self.job["outputs"] if not inside_run(self.run_dir, p)]
         if bad:
             # Refuse before pre-creating, truncating or deleting anything.
@@ -585,14 +656,14 @@ class Attempt:
         if not ok:
             for p in self.job["outputs"]:          # drop partial output before the retry
                 try:
-                    st = os.stat(p)
-                except OSError:
+                    st = os.lstat(p)               # lstat: a planted symlink is removed itself,
+                except OSError:                    # dangling included, never followed
                     continue
                 # The empty file this attempt pre-created counts as created by
                 # it, so it goes too: an empty output is never a result.
                 if p not in pre or st.st_mtime_ns != pre[p] or st.st_size == 0:
                     try:
-                        os.remove(p)
+                        os.remove(p)               # removes a symlink itself, not its target
                     except OSError:
                         pass
         return ok, timed_out
@@ -701,6 +772,17 @@ def _written_families(state, writers, judge_id, aid, fams):
     return out
 
 
+def write_no_output(run_dir, job):
+    """Mark a failed competitor job's outputs as NO OUTPUT (bracket.py counts
+    only a non-empty file as done). Every target passes safe_target first: an
+    engine that planted a symlink gets a refusal, never a write through it."""
+    for p in job["outputs"]:
+        safe_target(run_dir, p)
+    for p in job["outputs"]:
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("NO OUTPUT\n")
+
+
 def execute(root, run_dir, jobs, meta, stats, writers=None):
     """Run every missing job, with the retry ladder. Returns the job ids that
     ended with NO OUTPUT. Raises ArenaRunError if a judge or final job fails.
@@ -754,8 +836,8 @@ def execute(root, run_dir, jobs, meta, stats, writers=None):
                 if role in ("judge", "final") and family_of(fams, name) in comp:
                     with lock:
                         stats["conflicts"] = stats.get("conflicts", 0) + 1
-                        with open(os.path.join(run_dir, "conflicts.log"), "a",
-                                  encoding="utf-8") as fh:
+                        clog = safe_target(run_dir, os.path.join(run_dir, "conflicts.log"))
+                        with open(clog, "a", encoding="utf-8") as fh:
                             fh.write("%s: %s completed on %s, whose family a competitor "
                                      "also runs\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
                                                       job["id"], name))
@@ -778,9 +860,7 @@ def execute(root, run_dir, jobs, meta, stats, writers=None):
             raise ArenaRunError(
                 "judge job %s failed on every judge engine (%s); stopping rather than "
                 "deciding the match myself" % (job["id"], ", ".join(plan)))
-        for p in job["outputs"]:
-            with open(p, "w", encoding="utf-8") as fh:
-                fh.write("NO OUTPUT\n")
+        write_no_output(run_dir, job)
         no_output.append(job["id"])
 
     with ThreadPoolExecutor(max_workers=meta["max_parallel"]) as ex:
@@ -829,7 +909,8 @@ def check_containment(root, run_dir, before, label, found):
     if not diffs and not truncated:
         return
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    with open(os.path.join(run_dir, "containment.log"), "a", encoding="utf-8") as fh:
+    clog = safe_target(run_dir, os.path.join(run_dir, "containment.log"))
+    with open(clog, "a", encoding="utf-8") as fh:
         if diffs:
             fh.write("%s %s: %d difference(s) outside %s\n" % (stamp, label, len(diffs), ROOT_DIR))
             for d in diffs:
@@ -850,8 +931,8 @@ def check_containment(root, run_dir, before, label, found):
 
 # ---------------------------------------------------------------- phases
 
-def phase_jobs(root, phase):
-    out = bracket_ok(root, "prompts", phase, "--json")
+def phase_jobs(root, phase, run_dir):
+    out = bracket_ok(root, "prompts", phase, "--json", dir=run_dir)
     jobs = json.loads(out)["jobs"]
     return [j for j in jobs if not j["done"]]
 
@@ -865,6 +946,10 @@ def qualifier(root, run_dir, meta, hashes=None):
         task = fh.read()
     for aid in sorted(state["agents"]):
         sol = state["agents"][aid]["solution"]
+        if not inside_run(run_dir, sol):
+            print("qualifier: skipping %s: %s resolves outside the run dir"
+                  % (aid, sol), flush=True)
+            continue
         if not (os.path.isfile(sol) and os.path.getsize(sol) > 0):
             continue
         with open(sol, encoding="utf-8", errors="replace") as fh:
@@ -872,7 +957,7 @@ def qualifier(root, run_dir, meta, hashes=None):
         prob = jev_noul(task[:3000] + body[:8000], QUALIFIER_QUESTION, run_dir=run_dir)
         if prob is None or prob < 0.85:
             continue
-        r = bracket(root, "disqualify", aid, "--reason", "qualifier")
+        r = bracket(root, "disqualify", aid, "--reason", "qualifier", dir=run_dir)
         if hashes is not None:
             hashes["arena.json"] = file_hash(os.path.join(run_dir, "arena.json"))
         if r.returncode == 0:
@@ -893,21 +978,19 @@ def quarantine(run_dir, paths):
         if not inside_run(run_dir, p):
             raise ArenaRunError("refusing to quarantine %s: it resolves outside the "
                                 "run dir" % p)
-        os.makedirs(dst_dir, exist_ok=True)
         base = os.path.basename(p)
         n = 1
-        while os.path.exists(os.path.join(dst_dir, "%s.%d" % (base, n))):
+        while os.path.lexists(os.path.join(dst_dir, "%s.%d" % (base, n))):
             n += 1
-        dst = os.path.join(dst_dir, "%s.%d" % (base, n))
+        dst = safe_target(run_dir, os.path.join(dst_dir, "%s.%d" % (base, n)))
         shutil.move(p, dst)
         moved[p] = dst
     return moved
 
 
-def run_phase(root, phase, meta, stats, found, engine_override=None, writers=None,
+def run_phase(root, run_dir, phase, meta, stats, found, engine_override=None, writers=None,
               hashes=None):
-    run_dir = find_run(root)
-    jobs = phase_jobs(root, phase)
+    jobs = phase_jobs(root, phase, run_dir)
     if not jobs:
         return []
     if engine_override:
@@ -922,6 +1005,10 @@ def run_phase(root, phase, meta, stats, found, engine_override=None, writers=Non
     try:
         no_output = execute(root, run_dir, jobs, meta, stats, writers=writers)
         if phase == "spawn":
+            if hashes is not None:
+                # before the qualifier reads anything: an engine may have
+                # edited a control file while execute ran
+                check_controls(run_dir, hashes)
             qualifier(root, run_dir, meta, hashes=hashes)
     finally:
         check_containment(root, run_dir, before, phase, found)
@@ -1061,13 +1148,13 @@ def auto_loop(root, meta):
     hashes = {}                       # control file -> SHA-256 the runner last saw
     snap_controls(run_dir, hashes)
     for _ in range(500):
-        js = json.loads(bracket_ok(root, "next", "--json"))
+        js = json.loads(bracket_ok(root, "next", "--json", dir=run_dir))
         step = js["step"]
         if step == "run":
-            no_output += run_phase(root, js["phase"], meta, stats, found, writers=writers,
-                                   hashes=hashes)
+            no_output += run_phase(root, run_dir, js["phase"], meta, stats, found,
+                                   writers=writers, hashes=hashes)
         elif step == "collect":
-            r = bracket(root, "collect", "--json")
+            r = bracket(root, "collect", "--json", dir=run_dir)
             if r.returncode not in (0, 1):
                 raise ArenaRunError("bracket.py collect failed:\n%s%s" % (r.stdout, r.stderr))
             try:
@@ -1078,7 +1165,6 @@ def auto_loop(root, meta):
                 print("collect: %d verdict(s) recorded" % res.get("recorded", 0), flush=True)
                 continue
             invalid = [p for p in (res.get("invalid") or []) if isinstance(p, str)]
-            run_dir = find_run(root)
             if not invalid:
                 raise ArenaRunError(
                     "bracket.py collect could not record %d verdict(s) and named none as "
@@ -1093,13 +1179,13 @@ def auto_loop(root, meta):
                         "verdict %s was rejected %d times and quarantined as %s; stopping "
                         "rather than deciding the match itself" % (p, REPAIR_ROUNDS,
                                                                   rejected.get(p, "(moved)")))
-            js2 = json.loads(bracket_ok(root, "next", "--json"))
+            js2 = json.loads(bracket_ok(root, "next", "--json", dir=run_dir))
             if js2["step"] != "run":
                 raise ArenaRunError(
                     "after quarantining %d rejected verdict(s) in %s the next step is '%s', "
                     "not a phase to re-run" % (len(invalid), os.path.join(run_dir, "rejected"),
                                                js2["step"]))
-            jobs = phase_jobs(root, js2["phase"])
+            jobs = phase_jobs(root, js2["phase"], run_dir)
             state = load_state(run_dir)
             sides = match_sides(state)
             fams = family_map(state, meta.get("roster"))
@@ -1127,18 +1213,18 @@ def auto_loop(root, meta):
                 print("re-judging %s on %s (previous verdict(s) rejected)"
                       % (", ".join(sorted(override)),
                          ", ".join(sorted({override[k] for k in override}))), flush=True)
-            no_output += run_phase(root, js2["phase"], meta, stats, found,
+            no_output += run_phase(root, run_dir, js2["phase"], meta, stats, found,
                                    engine_override=override, writers=writers,
                                    hashes=hashes)
         elif step == "advance":
             rnd = js["round"]
-            print(bracket_ok(root, "advance"), end="")
+            print(bracket_ok(root, "advance", dir=run_dir), end="")
             state = load_state(run_dir)
-            after = json.loads(bracket_ok(root, "next", "--json"))
+            after = json.loads(bracket_ok(root, "next", "--json", dir=run_dir))
             print("Round %s done: %d of %d left." % (rnd, after["alive"], state["agents_n"]),
                   flush=True)
         else:
-            print(bracket_ok(root, "winner"), end="")
+            print(bracket_ok(root, "winner", dir=run_dir), end="")
             state = load_state(run_dir)
             champ = state["agents"].get(state["champion"] or "", {})
             print(json.dumps({"done": True, "winner": state["champion"],
@@ -1160,7 +1246,10 @@ def cmd_run(args):
     stats = {"ran": 0, "failed": 0, "skipped": 0, "conflicts": 0, "per_engine": {}}
     found = []
     writers = load_writers(run_dir)
-    no_output = run_phase(root, args.phase, meta, stats, found, writers=writers)
+    hashes = {}                            # control files snapped before the phase
+    snap_controls(run_dir, hashes)
+    no_output = run_phase(root, run_dir, args.phase, meta, stats, found, writers=writers,
+                          hashes=hashes)
     print("%s: %d job(s) run, %d attempt(s) failed, %d ended NO OUTPUT, %d conflict(s)"
           % (args.phase, stats["ran"] - stats["failed"], stats["failed"], len(no_output),
              stats["conflicts"]))

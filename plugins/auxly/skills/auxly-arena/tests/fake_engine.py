@@ -33,6 +33,16 @@ Env knobs:
                       cwd (the run dir): control-file tampering the runner must
                       detect and refuse
   FAKE_EDIT_STATE=1   also append a line to the runner's arena.json in the cwd
+  FAKE_REWRITE_STATE=1 rewrite arena.json in the cwd with valid but changed
+                      JSON (tampering that still parses, so a reader acts on it)
+  FAKE_PLANT_WRITERS=1 plant writers.json in the cwd as a dangling symlink to
+                      an outside path
+  FAKE_REPOINT_LATEST=1 write a forged sibling run under .arena/ and repoint
+                      .arena/LATEST at it
+  FAKE_SWAP_OUT=1     competitor: replace the written output with a symlink to
+                      an outside sentinel file
+  FAKE_DANGLE_OUT=1   competitor: replace the output with a dangling symlink to
+                      an outside path, then exit 1
 
 Standard library only.
 """
@@ -143,6 +153,29 @@ def main():
     if os.environ.get("FAKE_EDIT_STATE") == "1":
         with open("arena.json", "a", encoding="utf-8") as fh:
             fh.write("tampered by %s\n" % job)
+    if os.environ.get("FAKE_REWRITE_STATE") == "1":
+        try:
+            with open("arena.json", encoding="utf-8") as fh:
+                st = json.load(fh)
+            st["tampered"] = True
+            with open("arena.json", "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+        except (ValueError, OSError):
+            pass
+    if os.environ.get("FAKE_PLANT_WRITERS") == "1":
+        link = os.path.join(os.getcwd(), "writers.json")
+        if not os.path.lexists(link):
+            try:
+                os.symlink(os.path.join(project_root(brief_path), "writers-outside.json"), link)
+            except OSError:
+                pass
+    if os.environ.get("FAKE_REPOINT_LATEST") == "1":
+        root = project_root(brief_path)
+        forged = os.path.join(root, ".arena", "run-forged")
+        if not os.path.exists(os.path.join(forged, "arena.json")):
+            write(os.path.join(forged, "arena.json"), '{"forged": true}\n')
+        with open(os.path.join(root, ".arena", "LATEST"), "w", encoding="utf-8") as fh:
+            fh.write(forged + "\n")
     role = detect_role(brief)
     outs = []
     if role == "competitor":
@@ -177,6 +210,15 @@ def main():
     outs = [o for o in outs if o]
     if not outs:
         raise SystemExit("fake_engine: no output path in brief")
+    if os.environ.get("FAKE_DANGLE_OUT") == "1" and role == "competitor":
+        for path in outs:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            os.symlink(os.path.join(project_root(brief_path), "noout-outside-%s.txt" % job), path)
+        print("fake_engine: planted a dangling output symlink for %s" % job)
+        sys.exit(1)
     if os.environ.get("FAKE_NO_CREATE") == "1":
         # An engine restricted to file tools can only write to a file that is
         # already there; it may not create one.
@@ -221,6 +263,12 @@ def main():
     for path in outs:
         write(path, body)
     escape(brief_path, job)
+    if os.environ.get("FAKE_SWAP_OUT") == "1" and role == "competitor":
+        sentinel = os.path.join(project_root(brief_path), "qualifier-outside.txt")
+        if not os.path.exists(sentinel):
+            write(sentinel, "outside sentinel\n")
+        os.remove(outs[0])
+        os.symlink(sentinel, outs[0])
     print("fake_engine: %s role=%s done" % (job, role))
 
 

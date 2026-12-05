@@ -1069,5 +1069,163 @@ class RecursionGuard(TempDir):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class SafeTargets(TempDir):
+    """Engines run inside the run dir and can swap any path there for a symlink
+    between two bracket.py calls; every write refuses such a target instead of
+    following it outside the run dir."""
+
+    def setup(self, d, n=8, baseline=False):
+        args = ["init", "--agents", n, "--seed", "5", "--task", "t", "--dir", d]
+        if baseline:
+            bf = os.path.join(self.tmp, "baseline.md")
+            write(bf, "the rejected baseline answer\n")
+            args += ["--baseline-file", bf]
+        self.ok(*args)
+        st = load(d)
+        for aid, v in st["agents"].items():
+            os.makedirs(os.path.dirname(v["solution"]), exist_ok=True)
+            write(v["solution"], "solution by %s" % aid)
+        return st
+
+    def plant_outside(self, d, name):
+        outside = os.path.join(self.tmp, "outside-" + name)
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(d, name))
+        return outside
+
+    def test_prompts_refuses_a_planted_prompts_dir(self):
+        d = os.path.join(self.tmp, "pdir")
+        self.setup(d)
+        outside = self.plant_outside(d, "prompts")
+        r = cli("prompts", "spawn", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(os.listdir(outside), [], "no prompt was written outside the run dir")
+
+    def test_prompts_refuses_a_planted_output_dir(self):
+        d = os.path.join(self.tmp, "odir")
+        self.setup(d)
+        shutil.rmtree(os.path.join(d, "r0"))       # make room for the planted symlink
+        outside = self.plant_outside(d, "r0")
+        r = cli("prompts", "spawn", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(os.listdir(outside), [], "nothing was created outside the run dir")
+
+    def test_final_prompts_refuse_a_planted_final_dir(self):
+        d = os.path.join(self.tmp, "fdir")
+        st = self.setup(d, n=2, baseline=True)
+        m = st["rounds"][0]["matches"][0]
+        self.ok("record", m["id"], m["a"], "--reason", "x", "--dir", d)
+        self.ok("advance", "--dir", d)
+        self.assertTrue(load(d)["champion"], "the final check is pending")
+        outside = self.plant_outside(d, "final")
+        r = cli("prompts", "final", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(os.listdir(outside), [], "no blind copy left the run dir")
+
+    def test_disqualify_refuses_a_planted_disqualified_dir(self):
+        d = os.path.join(self.tmp, "dqdir")
+        self.setup(d)
+        outside = self.plant_outside(d, "disqualified")
+        r = cli("disqualify", "a003", "--reason", "cheated", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(os.listdir(outside), [], "the solution stayed inside the run dir")
+        self.assertEqual(load(d)["disqualified"], [], "nothing was recorded either")
+
+    def test_disqualify_refuses_a_symlinked_solution(self):
+        d = os.path.join(self.tmp, "dqsrc")
+        st = self.setup(d)
+        src = st["agents"]["a003"]["solution"]
+        victim = os.path.join(self.tmp, "dq-victim.md")
+        write(victim, "the planted outside file\n")
+        os.remove(src)
+        os.symlink(victim, src)
+        r = cli("disqualify", "a003", "--reason", "cheated", "--dir", d)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(read(victim), "the planted outside file\n", "never touched")
+        self.assertEqual(load(d)["disqualified"], [])
+        self.assertFalse(os.path.lexists(os.path.join(d, "disqualified", "a003.md")))
+
+    def test_record_refuses_a_symlinked_arena_json(self):
+        d = os.path.join(self.tmp, "sj")
+        st = self.setup(d, n=4)
+        m = st["rounds"][0]["matches"][0]
+        copy = os.path.join(self.tmp, "arena-copy.json")
+        shutil.copy(os.path.join(d, "arena.json"), copy)
+        os.remove(os.path.join(d, "arena.json"))
+        os.symlink(copy, os.path.join(d, "arena.json"))
+        before = read(copy)
+        r = cli("record", m["id"], m["a"], "--reason", "x", "--dir", d)
+        self.assertEqual(r.returncode, 2, "the runner refuses to rewrite a control symlink")
+        self.assertEqual(read(copy), before, "the outside copy was never rewritten")
+        self.assertTrue(os.path.islink(os.path.join(d, "arena.json")), "it is left alone")
+
+
+class EliminatedCounts(TempDir):
+    """Eliminated counts reflect who is actually out: a both-sides forfeit is
+    2 eliminated, and status_rows agrees with the status totals."""
+
+    def test_both_sides_forfeit_round_reports_two_eliminated(self):
+        d = os.path.join(self.tmp, "both2")
+        self.ok("init", "--agents", "2", "--seed", "5", "--task", "t", "--dir", d)
+        st = load(d)
+        for aid, v in st["agents"].items():
+            os.makedirs(os.path.dirname(v["solution"]), exist_ok=True)
+            write(v["solution"], "solution by %s" % aid)
+        m = st["rounds"][0]["matches"][0]
+        st["disqualified"] = [{"agent": m["a"], "reason": "cheated"},
+                              {"agent": m["b"], "reason": "cheated"}]
+        st["rounds"][0]["matches"][0].update(winner=m["a"], loser=m["b"],
+                                             reason="disqualified", source="forfeit")
+        with open(os.path.join(d, "arena.json"), "w", encoding="utf-8") as fh:
+            json.dump(st, fh, indent=1)
+        out = self.ok("advance", "--dir", d)
+        self.assertIn("0 through, 2 eliminated", out, "both sides are out, not just 1")
+        rows = B.status_rows(load(d))
+        self.assertEqual(rows[0]["eliminated"], 2)
+        sj = json.loads(self.ok("status", "--json", "--dir", d))
+        self.assertEqual(sj["alive"], 0)
+        self.assertEqual(sj["eliminated"], 2)
+        self.assertEqual(sum(r["eliminated"] for r in sj["rounds"]), 2,
+                         "status_rows agrees with the status total")
+
+    def test_advance_reports_real_eliminated_count(self):
+        d = os.path.join(self.tmp, "count")
+        self.ok("init", "--agents", "4", "--seed", "5", "--task", "t", "--dir", d)
+        st = load(d)
+        for aid, v in st["agents"].items():
+            os.makedirs(os.path.dirname(v["solution"]), exist_ok=True)
+            write(v["solution"], "solution by %s" % aid)
+        m0 = st["rounds"][0]["matches"][0]
+        for aid in (m0["a"], m0["b"]):
+            self.ok("disqualify", aid, "--reason", "cheated", "--dir", d)
+        for phase in ("attack", "defend", "judge"):
+            self.ok("prompts", phase, "--dir", d)
+            for j in B.phase_jobs(load(d), phase):
+                os.makedirs(os.path.dirname(j["outputs"][0]), exist_ok=True)
+                if phase == "attack":
+                    write(j["outputs"][0], "ATTACK 1 [MINOR] x\n")
+                elif phase == "defend":
+                    write(j["outputs"][0], "ATTACK 1: CONCEDE.\n")
+                    write(j["outputs"][1], "revised by %s" % j["agent"])
+                else:
+                    a, b = j["a"], j["b"]
+                    v = {"match": j["match"], "scores": {a: {k: 9 for k, _ in B.WEIGHTS},
+                                                         b: {k: 4 for k, _ in B.WEIGHTS}},
+                         "winner": a, "reason": "fake", "standing": {a: [], b: []}}
+                    write(j["outputs"][0], json.dumps(v))
+        self.ok("collect", "--dir", d)
+        out = self.ok("advance", "--dir", d)
+        self.assertIn("1 through, 3 eliminated", out,
+                      "2 from the all-disqualified match plus 1 beaten loser")
+        sj = json.loads(self.ok("status", "--json", "--dir", d))
+        self.assertEqual(sj["rounds"][0]["eliminated"], 3)
+        self.assertEqual(sj["eliminated"], 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

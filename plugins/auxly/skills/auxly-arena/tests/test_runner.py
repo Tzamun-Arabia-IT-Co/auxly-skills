@@ -1626,6 +1626,72 @@ class PathGuards(unittest.TestCase):
         self.assertEqual(self.sentinel_intact(), "sentinel\n")
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "rejected")))
 
+    def test_quarantine_refuses_a_rejected_dir_symlinked_outside(self):
+        rej = os.path.join(self.out, "rejected-outside")
+        os.makedirs(rej)
+        os.symlink(rej, os.path.join(self.tmp, "rejected"))
+        verdict = os.path.join(self.tmp, "r1", "r1-m1.verdict.json")
+        os.makedirs(os.path.dirname(verdict), exist_ok=True)
+        with open(verdict, "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.quarantine(self.tmp, [verdict])
+        self.assertEqual(os.listdir(rej), [], "the outside dir stayed empty")
+        self.assertTrue(os.path.exists(verdict), "the verdict was not consumed")
+
+    def test_attempt_refuses_a_logs_dir_symlinked_outside(self):
+        logs = os.path.join(self.out, "logs-outside")
+        os.makedirs(logs)
+        os.symlink(logs, os.path.join(self.tmp, "logs"))
+        target = os.path.join(self.tmp, "r0", "a001.md")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        eng = arena_run.norm_engine("e", {"cmd": fake_cmd("e")})
+        job = {"id": "a001.spawn", "outputs": [target], "prompt": "brief"}
+        att = arena_run.Attempt(self.tmp, job, eng, 1, threading.Semaphore(1))
+        with self.assertRaises(arena_run.ArenaRunError):
+            att.run(dict(os.environ))
+        self.assertEqual(os.listdir(logs), [], "no log was written outside the run dir")
+        self.assertFalse(os.path.exists(target), "nothing else ran after the refusal")
+
+
+class NoOutputRefusal(unittest.TestCase):
+    """A failed competitor job gets NO OUTPUT written to its outputs; a planted
+    symlink in their place must be refused, never written through."""
+
+    def test_write_no_output_refuses_a_planted_symlink(self):
+        with tempfile.TemporaryDirectory() as run:
+            out = tempfile.mkdtemp(prefix="arena-noout-out-")
+            self.addCleanup(shutil.rmtree, out, True)
+            target = os.path.join(run, "r0", "a001.md")
+            victim = os.path.join(out, "victim.txt")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.symlink(victim, target)                       # dangling
+            with self.assertRaises(arena_run.ArenaRunError):
+                arena_run.write_no_output(run, {"id": "a001.spawn", "outputs": [target]})
+            self.assertFalse(os.path.exists(victim), "the outside path was never created")
+            self.assertTrue(os.path.islink(target), "the refusal left the symlink alone")
+
+
+class DanglingOutput(TempProject):
+    """End to end: an engine that swaps its output for a dangling symlink to an
+    outside path and always exits non-zero. The cleanup must remove the link
+    itself, and the final NO OUTPUT write must never reach the outside path."""
+
+    def test_failed_attempts_remove_a_dangling_output_symlink(self):
+        outside_glob = os.path.join(self.proj, "noout-outside-*.txt")
+        r = self.arena("start", "--task-file", self.task, "--agents", "2", "--seed", "1",
+                       FAKE_DANGLE_OUT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.summary(r.stdout)["done"])
+        self.assertEqual(glob.glob(outside_glob), [],
+                         "no NO OUTPUT ever landed outside the run dir")
+        state = self.state()
+        for aid in sorted(state["agents"]):
+            spawn_out = os.path.join(self.run_dir(), "r0", aid + ".md")
+            with open(spawn_out, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "NO OUTPUT\n",
+                                 "%s's spawn output ended with the runner's marker" % aid)
+
 
 class OutsideOutput(TempProject):
     """End to end: a declared output that resolves outside the run dir refuses
@@ -1750,6 +1816,193 @@ class KilledRunResume(TempProject):
         self.assertIn("Solution by", body, "the re-run job wrote a real answer")
         writers = load_json(os.path.join(self.run_dir(), "writers.json"))
         self.assertIn(out, writers, "the re-run engine is recorded as the writer")
+
+
+class FileHash(unittest.TestCase):
+    """file_hash must never confuse a planted symlink, an unstattable entry or
+    an unreadable file with a control file that was simply never written."""
+
+    def test_symlink_directory_and_missing_never_hash_alike(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "real.json")
+            with open(real, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            content = arena_run.file_hash(real)
+            self.assertEqual(len(content), 64)
+            missing = os.path.join(d, "never-written.json")
+            self.assertIsNone(arena_run.file_hash(missing), "missing is None")
+            link = os.path.join(d, "planted.json")
+            os.symlink(os.path.join(d, "target-outside.json"), link)      # dangling
+            planted = arena_run.file_hash(link)
+            self.assertIsNotNone(planted, "a dangling symlink is not a missing file")
+            self.assertNotEqual(planted, content)
+            self.assertNotEqual(planted, arena_run.file_hash(missing))
+            adir = os.path.join(d, "swapped-for-a-dir")
+            os.makedirs(adir)
+            h = arena_run.file_hash(adir)
+            self.assertIsNotNone(h, "an entry that cannot be opened is not missing either")
+            self.assertNotIn(h, (content, planted, arena_run.file_hash(missing)))
+
+
+class QualifierTamper(TempProject):
+    """The qualifier decides on live state the engines can rewrite: the control
+    check must run right after execute() and before the qualifier acts on it,
+    and a solution that resolves outside the run dir is skipped, never read
+    and never sent to jev."""
+
+    def setUp(self):
+        super().setUp()
+        self.jevbin = os.path.join(self.tmp, "jevbin5")
+        os.makedirs(self.jevbin, exist_ok=True)
+        jev = os.path.join(self.jevbin, "jev")
+        noul = json.dumps({"model": "jev-1.14.0",
+                           "answers": {"q": {"type": "noul", "noul": 0.99}}, "usage": {}})
+        with open(jev, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho '%s'\n" % noul.replace("'", "'\\''"))
+        os.chmod(jev, 0o755)
+
+    def arena_jev(self, *args, **env_extra):
+        return self.arena(*args, PATH=self.jevbin + os.pathsep + self.nopath, **env_extra)
+
+    def test_control_check_stops_before_the_qualifier_acts(self):
+        r = self.arena_jev("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                           "--agents", "2", "--seed", "1", FAKE_REWRITE_STATE="1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("control file changed by an engine", r.stderr)
+        self.assertNotIn("disqualified", r.stdout, "the qualifier never got to act")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "disqualified")),
+                         "no solution was moved on tampered state")
+        r0 = os.path.join(self.run_dir(), "r0")
+        for name in sorted(os.listdir(r0)):
+            with open(os.path.join(r0, name), encoding="utf-8") as fh:
+                self.assertIn("Solution by", fh.read(),
+                              "%s was moved or rewritten: the qualifier acted" % name)
+
+    def test_qualifier_skips_a_solution_outside_the_run_dir(self):
+        sentinel = os.path.join(self.proj, "qualifier-outside.txt")
+        r = self.arena_jev("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                           "--agents", "2", "--seed", "1", FAKE_SWAP_OUT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("resolves outside the run dir", r.stdout, "the qualifier skipped the swap")
+        self.assertNotIn("disqualified", r.stdout, "nothing outside the run dir was judged")
+        self.assertEqual(self.state()["disqualified"], [])
+        with open(sentinel, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "outside sentinel\n", "the engine read it, nobody else")
+
+
+class PlantedControls(TempProject):
+    """writers.json planted as a dangling symlink must read as changed, not
+    missing: the run stops and the symlink target is never created."""
+
+    def test_dangling_writers_symlink_stops_the_run(self):
+        outside = os.path.join(self.proj, "writers-outside.json")
+        r = self.arena("start", "--task-file", self.task, "--agents", "2", "--seed", "1",
+                       FAKE_PLANT_WRITERS="1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("control file changed by an engine", r.stderr)
+        self.assertFalse(os.path.exists(outside),
+                         "the runner wrote through the planted symlink")
+
+
+class PinnedRunDir(TempProject):
+    """auto_loop resolves the run dir once and passes it everywhere, with
+    --dir on every bracket.py call: an engine that repoints .arena/LATEST at a
+    forged sibling run mid-run never switches the runner over."""
+
+    def test_repointed_latest_never_switches_runs(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2,e3",
+                         "--judge-engines", "e1,e2,e3", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        run = self.run_dir()                       # the real run, before any tampering
+        with open(os.path.join(run, "arena-run.json"), "w", encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e2", "e3"]}, fh, indent=1)
+        r = self.arena("auto", FAKE_REPOINT_LATEST="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.summary(r.stdout)["done"], "the run finished on the original dir")
+        with open(os.path.join(run, "arena.json"), encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["champion"],
+                            "the original run was driven to a champion")
+        forged = os.path.join(self.proj, ".arena", "run-forged", "arena.json")
+        with open(forged, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), '{"forged": true}\n',
+                             "the forged arena.json was never read or rewritten")
+
+
+class RunTamper(TempProject):
+    """`arena_run.py run <phase>` snaps the control hashes too: tampering with
+    arena-run.json during the phase stops it with the control-file error."""
+
+    def test_run_spawn_stops_on_meta_tampering(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2,e3",
+                         "--judge-engines", "e1,e2,e3", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "arena-run.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e2", "e3"]}, fh, indent=1)
+        r = self.arena("run", "spawn", FAKE_EDIT_META="1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("control file changed by an engine", r.stderr)
+
+
+class RunnerLogTamper(TempProject):
+    """conflicts.log and containment.log are runner writes inside the run dir:
+    a planted symlink in their place is refused, never written through. The
+    roster is 2 engines of one family, so every judge shares a competitor's
+    family and the judge phase always writes conflicts.log."""
+
+    def setUp(self):
+        super().setUp()
+        engines = {}
+        for name in ("e1", "e2"):
+            engines[name] = {"cmd": fake_cmd(name), "max_parallel": 2, "timeout_min": 20,
+                             "data": ["public"], "roles": ["competitor", "judge", "final"],
+                             "family": "onefamily"}
+        doc = {"engines": engines, "judges": ["e1", "e2"], "final": "e1", "max_parallel": 4}
+        self.roster = os.path.join(self.tmp, "engines.json")
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+
+    def seeded_run(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2",
+                         "--judge-engines", "e1,e2", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "arena-run.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e2"]}, fh, indent=1)
+
+    def test_a_conflicted_judge_is_still_logged(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "conflicts.log"), encoding="utf-8") as fh:
+            self.assertIn("whose family a competitor also runs", fh.read())
+
+    def test_planted_conflicts_log_is_refused(self):
+        self.seeded_run()
+        run = self.run_dir()
+        for phase in ("spawn", "attack", "defend"):
+            r = self.arena("run", phase)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        outside = os.path.join(self.proj, "conflicts-outside.log")
+        os.symlink(outside, os.path.join(run, "conflicts.log"))    # dangling
+        r = self.arena("run", "judge")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing", r.stderr)
+        self.assertFalse(os.path.exists(outside), "nothing landed outside the run dir")
+
+    def test_planted_containment_log_is_refused(self):
+        self.seeded_run()
+        outside = os.path.join(self.proj, "containment-outside.log")
+        os.symlink(outside, os.path.join(self.run_dir(), "containment.log"))  # dangling
+        r = self.arena("run", "spawn", FAKE_ESCAPE="1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing", r.stderr)
+        self.assertFalse(os.path.exists(outside), "nothing landed outside the run dir")
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -887,24 +888,27 @@ def write_prompts(state, phase):
     templates = load_templates()
     task = read_task(state)
     for j in jobs:
-        for p in j["outputs"] + [j["prompt"]]:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
+        for p in j["outputs"]:
+            # parent dirs only: the output file itself is the engine's to write,
+            # and the runner refuses an output that is or resolves to a symlink
+            safe_target(state["dir"], os.path.dirname(p))
+        safe_target(state["dir"], j["prompt"])
         body = render_job(state, j, templates, task)
         with open(j["prompt"], "w", encoding="utf-8") as fh:
             fh.write(body + "\n")
     if phase == "spawn":
         for aid in state["agents"]:
-            os.makedirs(os.path.join(state["dir"], "scratch", aid), exist_ok=True)
+            safe_target(state["dir"], os.path.join(state["dir"], "scratch", aid))
     if phase == "final":
         # Blind copies: the final judge sees X and Y, never which one is the champion.
         fin = state["final"]
         sources = {"champion": state["agents"][state["champion"]]["solution"],
                    "baseline": os.path.join(state["dir"], "baseline.md")}
-        os.makedirs(os.path.join(state["dir"], "final"), exist_ok=True)
         for label in ("X", "Y"):
+            dst = safe_target(state["dir"], os.path.join(state["dir"], "final", label + ".md"))
             with open(sources[fin[label]], encoding="utf-8", errors="replace") as src, \
-                    open(os.path.join(state["dir"], "final", label + ".md"), "w", encoding="utf-8") as dst:
-                dst.write(src.read())
+                    open(dst, "w", encoding="utf-8") as out:
+                out.write(src.read())
     return jobs
 
 
@@ -973,13 +977,63 @@ def load_state(args):
         return json.load(fh)
 
 
+# ---------------------------------------------------------------- safe writes
+# Engines run inside the run dir and can swap any path there for a symlink
+# (dangling included) between two bracket.py calls. Every write inside the run
+# dir checks its target with safe_target first and replaces whole files with
+# atomic_write, so a planted symlink gets an error, never a write through it.
+
+def safe_target(run_dir, path):
+    """Vet a write target inside the run dir and return it. Refuse (raise)
+    when path itself is a symlink, dangling included, or when its parent
+    resolves outside the run dir; check every existing ancestor between the
+    parent and run_dir the same way, then create missing parent dirs."""
+    run = os.path.realpath(run_dir)
+    p = os.path.abspath(path)
+    if os.path.islink(p):
+        raise ArenaError("refusing to write %s: it is a symlink planted inside the run dir" % path)
+    if os.path.realpath(p) == run:         # the run dir itself is its own valid parent
+        return p
+    anc = os.path.dirname(p)
+    while True:
+        if os.path.islink(anc):
+            raise ArenaError("refusing to write %s: %s is a symlink planted inside the run dir"
+                             % (path, anc))
+        real = os.path.realpath(anc)
+        if real == run:
+            break
+        if not real.startswith(run + os.sep):
+            raise ArenaError("refusing to write %s: it resolves outside the run dir %s"
+                             % (path, run_dir))
+        up = os.path.dirname(anc)
+        if up == anc:
+            break                       # reached the root; the check above caught it
+        anc = up
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    return p
+
+
+def atomic_write(path, text):
+    """Write text via a temp file in the same directory and os.replace: the
+    final rename swaps the whole file in, so a planted symlink at path is
+    replaced rather than followed and no reader sees a half-written file."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                               prefix=".bracket-tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def save_state(state):
-    path = os.path.join(state["dir"], STATE_FILE)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=1)
-        fh.write("\n")
-    os.replace(tmp, path)
+    path = safe_target(state["dir"], os.path.join(state["dir"], STATE_FILE))
+    atomic_write(path, json.dumps(state, indent=1) + "\n")
 
 
 def _cmd(*parts):
@@ -1276,8 +1330,8 @@ def cmd_disqualify(args):
         raise ArenaError("refusing: %d of %d competitors are disqualified already and that would pass half"
                          % (len(dq), state["agents_n"]))
     src = state["agents"][aid]["solution"]
-    dst = os.path.join(state["dir"], "disqualified", aid + ".md")
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    safe_target(state["dir"], src)         # a planted source symlink is refused
+    dst = safe_target(state["dir"], os.path.join(state["dir"], "disqualified", aid + ".md"))
     os.replace(src, dst)
     with open(src, "w", encoding="utf-8") as fh:
         fh.write("NO OUTPUT\n")
@@ -1339,7 +1393,7 @@ def cmd_advance(args):
     survivors = advance(state)
     save_state(state)
     print("round %s closed: %d through, %d eliminated"
-          % (closing, len(survivors), len(rd["matches"])))
+          % (closing, len(survivors), len(rd["alive"]) - len(survivors)))
     if state["champion"]:
         print("CHAMPION: %s. %s" % (state["champion"], _cmd("next")))
     else:
@@ -1353,8 +1407,11 @@ def status_rows(state):
     rows = []
     for rd in state["rounds"]:
         recorded = sum(1 for m in rd["matches"] if m["winner"])
+        # agents actually out after this round: a both-sides forfeit is 2,
+        # a recorded winner whose side was also disqualified is still 1
+        eliminated = sum(1 for v in state["agents"].values() if v["eliminated_in"] == rd["n"])
         rows.append({"round": rd["n"], "alive": len(rd["alive"]), "matches": len(rd["matches"]),
-                     "bye": rd["bye"], "eliminated": recorded,
+                     "bye": rd["bye"], "eliminated": eliminated,
                      "state": "closed" if rd["closed"] else "open, %d of %d recorded" % (recorded, len(rd["matches"]))})
     return rows
 
