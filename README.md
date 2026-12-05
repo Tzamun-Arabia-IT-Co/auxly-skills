@@ -25,6 +25,7 @@ parts caused more confusion than value. v2 keeps only what's stable and useful.)
 |---|---|
 | **`/auxly-council`** | **Scans** your machine for installed model CLIs (Codex, Claude, Gemini, agy/Antigravity, kimi, qwen, OpenCode) and **asks which to include**. The chosen models each write an independent plan; the plans are anonymized, randomized, and merged by a Claude judge into **one vetted `final-plan.md`** plus a **self-contained, Auxly-branded `plan.html`** that opens in your browser for review — no server. No codex/gemini/agy installed? Falls back to a **Claude-only persona council** (architect + pragmatist + risk-hawk). |
 | **`/auxly-execute`** | Claude works the accepted plan using its **native todo list** for live progress (the built-in, can't-get-stuck view) and keeps a short `PROGRESS.md`. Any decision or risky/irreversible step is surfaced as a clear question in chat. No dashboard, no scripts — pure instructions over Claude's own tools. |
+| **`/auxly-skill-audit`** | **Audits every installed Claude Code skill**: counts real usage from local transcripts, classifies skills as **used / referenced / duplicated / unused / broken**, flags oversized descriptions and skills shared with other AI tools, and estimates the **context tokens each skill costs per turn**. Report-only: prints a Markdown or JSON report and hands you safe, reversible offload commands - it changes nothing itself. |
 
 All **pure Python standard library + a browser** for the council report. No third-party packages, no
 network/CDN, logo embedded. Runs anywhere.

@@ -14,6 +14,7 @@ Local path (set by the installer): `$AUXLY_SKILLS_HOME` (default `~/.auxly-skill
 |---|---|
 | **auxly-council** | plan a change with a bias-resistant multi-model council. It scans installed CLIs (codex/claude/gemini/agy/kimi/qwen/opencode), asks which to include, then merges their plans into one `final-plan.md` + a self-contained `plan.html` to review. |
 | **auxly-execute** | execute an accepted plan. Claude turns it into a native todo list, works it step by step, keeps a `PROGRESS.md`, and asks in chat before any decision or irreversible step. |
+| **auxly-skill-audit** | audit installed Claude Code skills: which are used, referenced, duplicated or unused, and what each costs in context tokens. Report-only; it suggests safe offload moves and never changes anything itself. |
 
 Each skill has a full `SKILL.md` under `plugins/auxly/skills/<name>/` — read it for the detailed
 workflow. On Claude Code / OpenCode / Qwen / Kimi these load as native skills (`/auxly-...`).
