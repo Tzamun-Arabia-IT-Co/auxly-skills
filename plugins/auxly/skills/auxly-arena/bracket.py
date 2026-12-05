@@ -34,6 +34,7 @@ import math
 import os
 import random
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -275,10 +276,6 @@ def final_out(d):
 def prompt_path(d, rnd, job_id):
     sub = "final" if rnd is None else "r%d" % rnd
     return os.path.join(d, "prompts", sub, job_id + ".md")
-
-
-def _has_output(path):
-    return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
 # ---------------------------------------------------------------- the bracket
@@ -534,7 +531,7 @@ def advance(state):
         loser["eliminated_by"] = winner
         for aid in (m["a"], m["b"]):
             rev = revised_out(state["dir"], rd["n"], m["id"], aid)
-            if _has_output(rev):
+            if _has_output(state["dir"], rev):
                 state["agents"][aid]["solution"] = rev
         survivors.append(winner)
     for aid in sorted(dq):
@@ -668,7 +665,7 @@ def collect_rows(state, set_aside=True):
         if not fin or fin.get("result"):
             return rows
         path = final_out(d)
-        if not _has_output(path):
+        if not _has_output(d, path):
             return [{"id": "final", "what": "missing", "note": "", "path": path}]
         with open(path, encoding="utf-8", errors="replace") as fh:
             v = extract_json(fh.read())
@@ -710,7 +707,7 @@ def collect_rows(state, set_aside=True):
             rows.append({"id": m["id"], "what": "recorded", "note": note, "path": ""})
             continue
         path = verdict_out(d, rd["n"], m["id"])
-        if not _has_output(path):
+        if not _has_output(d, path):
             rows.append({"id": m["id"], "what": "missing", "note": "", "path": path})
             continue
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -795,8 +792,8 @@ def phase_jobs(state, phase):
     return jobs
 
 
-def missing_jobs(jobs):
-    return [j for j in jobs if not all(_has_output(p) for p in j["outputs"])]
+def missing_jobs(jobs, run_dir):
+    return [j for j in jobs if not all(_has_output(run_dir, p) for p in j["outputs"])]
 
 
 _TEMPLATE_RE = re.compile(r"<!-- template:([a-z]+) -->\s*```text\n(.*?)\n```\s*<!-- /template:\1 -->", re.S)
@@ -824,7 +821,10 @@ def fill(template, values):
 
 def read_task(state):
     """The task exactly as init stored it (init adds one trailing newline to the file)."""
-    with open(os.path.join(state["dir"], "task.md"), encoding="utf-8") as fh:
+    path = os.path.join(state["dir"], "task.md")
+    if not real_output(state["dir"], path):
+        raise ArenaError("refusing to read %s: it is not a real file inside the run dir" % path)
+    with open(path, encoding="utf-8") as fh:
         return fh.read().rstrip("\n")
 
 
@@ -889,46 +889,50 @@ def write_prompts(state, phase):
     task = read_task(state)
     for j in jobs:
         for p in j["outputs"]:
-            # parent dirs only: the output file itself is the engine's to write,
-            # and the runner refuses an output that is or resolves to a symlink
-            safe_target(state["dir"], os.path.dirname(p))
+            # the output file itself is the engine's to write, and the runner
+            # refuses an output that is or resolves to a symlink
+            safe_dir(state["dir"], os.path.dirname(p))
         safe_target(state["dir"], j["prompt"])
         body = render_job(state, j, templates, task)
-        with open(j["prompt"], "w", encoding="utf-8") as fh:
-            fh.write(body + "\n")
+        atomic_write(j["prompt"], body + "\n")
     if phase == "spawn":
         for aid in state["agents"]:
-            safe_target(state["dir"], os.path.join(state["dir"], "scratch", aid))
+            safe_dir(state["dir"], os.path.join(state["dir"], "scratch", aid))
     if phase == "final":
         # Blind copies: the final judge sees X and Y, never which one is the champion.
         fin = state["final"]
         sources = {"champion": state["agents"][state["champion"]]["solution"],
                    "baseline": os.path.join(state["dir"], "baseline.md")}
         for label in ("X", "Y"):
-            dst = safe_target(state["dir"], os.path.join(state["dir"], "final", label + ".md"))
-            with open(sources[fin[label]], encoding="utf-8", errors="replace") as src, \
-                    open(dst, "w", encoding="utf-8") as out:
-                out.write(src.read())
+            src = sources[fin[label]]
+            if not real_output(state["dir"], src):
+                raise ArenaError("refusing to copy %s: it is not a real file inside "
+                                 "the run dir" % src)
+            with open(src, encoding="utf-8", errors="replace") as fh:
+                body = fh.read()
+            atomic_write(safe_target(state["dir"],
+                                     os.path.join(state["dir"], "final", label + ".md")), body)
     return jobs
 
 
 def next_action(state):
     """(phase, jobs_left, jobs_total). phase is one of spawn, attack, defend, judge,
     final, collect, advance, done."""
+    d = state["dir"]
     spawn = phase_jobs(state, "spawn")
-    left = missing_jobs(spawn)
+    left = missing_jobs(spawn, d)
     if left:
         return "spawn", left, spawn
     if state["champion"]:
         fin = state.get("final")
         if fin and not fin.get("result"):
             jobs = phase_jobs(state, "final")
-            left = missing_jobs(jobs)
+            left = missing_jobs(jobs, d)
             return ("final", left, jobs) if left else ("collect", [], jobs)
         return "done", [], []
     for phase in ("attack", "defend", "judge"):
         jobs = phase_jobs(state, phase)
-        left = missing_jobs(jobs)
+        left = missing_jobs(jobs, d)
         if left:
             return phase, left, jobs
     rd = current_round(state)
@@ -1029,6 +1033,32 @@ def atomic_write(path, text):
         except OSError:
             pass
         raise
+
+
+def safe_dir(run_dir, path):
+    """Vet a directory the same way as a write target and create it: engines
+    write their outputs there, so it must really exist inside the run dir."""
+    return os.makedirs(safe_target(run_dir, path), exist_ok=True)
+
+
+def real_output(run_dir, path):
+    """True only for a real engine answer: not a symlink, a lone regular file
+    (st_nlink == 1, so a planted hard link to an outside file counts out),
+    non-empty, and resolving inside the run dir."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
+            or st.st_nlink != 1 or st.st_size == 0:
+        return False
+    run = os.path.realpath(run_dir)
+    real = os.path.realpath(path)
+    return real == run or real.startswith(run + os.sep)
+
+
+def _has_output(run_dir, path):
+    return real_output(run_dir, path)
 
 
 def save_state(state):
@@ -1142,6 +1172,9 @@ def cmd_init(args):
     if unknown:
         raise ArenaError("--families names unknown engine(s): %s" % ", ".join(unknown))
     default_dir = not args.dir
+    if default_dir and os.path.islink(os.path.join(ROOT, LATEST)):
+        raise ArenaError("refusing to write %s: it is a symlink planted in this project"
+                         % os.path.join(ROOT, LATEST))
     d = os.path.abspath(args.dir or os.path.join(ROOT, "run-%s-s%s" % (time.strftime("%Y%m%d-%H%M%S"), seed)))
     if os.path.exists(os.path.join(d, STATE_FILE)):
         raise ArenaError("%s already has an arena in it. Pick another --dir" % d)
@@ -1162,8 +1195,7 @@ def cmd_init(args):
     save_state(state)
     if default_dir:
         os.makedirs(ROOT, exist_ok=True)
-        with open(os.path.join(ROOT, LATEST), "w", encoding="utf-8") as fh:
-            fh.write(d + "\n")
+        atomic_write(os.path.join(ROOT, LATEST), d + "\n")
     t = plan_totals(n, args.wave)
     print("arena ready: %s" % d)
     print("seed %s. %d agents, %d distinct cards dealt from %d, no repeats."
@@ -1242,13 +1274,13 @@ def cmd_prompts(args):
             "phase": args.phase, "round": rnd, "wave": state["wave"],
             "jobs": [{"id": j["id"], "prompt": j["prompt"], "outputs": j["outputs"],
                       "engine": j.get("engine"), "role": j["kind"], "agent": j.get("agent"),
-                      "done": all(_has_output(p) for p in j["outputs"])} for j in jobs],
+                      "done": all(_has_output(state["dir"], p) for p in j["outputs"])} for j in jobs],
         }, indent=1))
         return 0
     if not jobs:
         print("nothing to run for %s right now. %s" % (args.phase, _cmd("next")))
         return 0
-    left = missing_jobs(jobs)
+    left = missing_jobs(jobs, state["dir"])
     w = state["wave"]
     rd = current_round(state)
     where = "round 0" if args.phase == "spawn" else ("final" if args.phase == "final" else "round %d" % rd["n"])
@@ -1271,10 +1303,10 @@ def cmd_prompts(args):
 def cmd_check(args):
     state = load_state(args)
     jobs = phase_jobs(state, args.phase)
-    left = missing_jobs(jobs)
+    left = missing_jobs(jobs, state["dir"])
     print("%s: %d of %d job(s) done" % (args.phase, len(jobs) - len(left), len(jobs)))
     for j in left:
-        gone = [p for p in j["outputs"] if not _has_output(p)]
+        gone = [p for p in j["outputs"] if not _has_output(state["dir"], p)]
         print("  missing %-26s %s" % (j["id"], ", ".join(gone)))
     return 1 if left else 0
 
@@ -1321,7 +1353,8 @@ def cmd_disqualify(args):
     if state["champion"] or rd is None or rd["n"] != 1 or rd["closed"] \
             or any(m["winner"] for m in rd["matches"]):
         raise ArenaError("disqualify only works after spawn and before any round-1 verdict is collected")
-    not_spawned = [a for a, v in sorted(state["agents"].items()) if not _has_output(v["solution"])]
+    not_spawned = [a for a, v in sorted(state["agents"].items())
+                   if not _has_output(state["dir"], v["solution"])]
     if not_spawned:
         raise ArenaError("spawn is not finished: no solution from %s" % ", ".join(not_spawned))
     if aid in (x["agent"] for x in dq):
@@ -1333,8 +1366,7 @@ def cmd_disqualify(args):
     safe_target(state["dir"], src)         # a planted source symlink is refused
     dst = safe_target(state["dir"], os.path.join(state["dir"], "disqualified", aid + ".md"))
     os.replace(src, dst)
-    with open(src, "w", encoding="utf-8") as fh:
-        fh.write("NO OUTPUT\n")
+    atomic_write(safe_target(state["dir"], src), "NO OUTPUT\n")
     dq.append({"agent": aid, "reason": args.reason})
     rd = state["rounds"][0]
     if rd["bye"] == aid:

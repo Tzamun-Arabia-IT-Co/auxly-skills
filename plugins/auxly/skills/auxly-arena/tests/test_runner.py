@@ -1428,6 +1428,141 @@ class QualifierJev(TempProject):
         self.assertTrue(self.summary(r.stdout)["done"])
 
 
+class RealOutputs(TempProject):
+    """An output counts as written only when it is a real lone regular file
+    inside the run dir: an engine that swaps it for a symlink (outside or at
+    task.md) fails the attempt, and what it points at is never read or written."""
+
+    def test_swapped_output_is_not_a_success_and_never_reaches_final(self):
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 2, "--seed", 1, FAKE_SWAP_OUT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertGreater(s["failures"], 0, "the swap made the spawn attempts fail")
+        sentinel = os.path.join(self.proj, "qualifier-outside.txt")
+        with open(sentinel, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "outside sentinel\n", "only the engine read it")
+        for label in ("X", "Y"):
+            path = os.path.join(self.run_dir(), "final", label + ".md")
+            with open(path, encoding="utf-8") as fh:
+                self.assertNotIn("outside sentinel", fh.read(),
+                                 "%s must never hold the symlink target's content" % path)
+
+
+class PlantedOutputSymlink(unittest.TestCase):
+    """A symlink planted at a future output, pointing at task.md inside the run
+    dir: the runner must refuse the target, never truncate through it."""
+
+    def test_precreate_refuses_a_symlink_pointing_at_task_md(self):
+        tmp = tempfile.mkdtemp(prefix="arena-planted-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        task = os.path.join(tmp, "task.md")
+        with open(task, "w", encoding="utf-8") as fh:
+            fh.write("the task text\n")
+        out = os.path.join(tmp, "r0", "a001.md")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        os.symlink(task, out)
+        eng = arena_run.norm_engine("e", {"cmd": fake_cmd("e")})
+        job = {"id": "a001.spawn", "outputs": [out], "prompt": "brief"}
+        att = arena_run.Attempt(tmp, job, eng, 1, threading.Semaphore(1))
+        with self.assertRaises(arena_run.ArenaRunError):
+            att.run(dict(os.environ))
+        with open(task, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "the task text\n", "task.md was never touched")
+
+
+class HardLinks(unittest.TestCase):
+    """A hard link planted at a runner write target: the write is refused or
+    swapped out whole, and the linked file stays byte-identical."""
+
+    BYTES = b"sentinel bytes 31337\n"
+
+    def sentinel(self, out_dir):
+        path = os.path.join(out_dir, "sentinel.md")
+        with open(path, "wb") as fh:
+            fh.write(self.BYTES)
+        return path
+
+    def test_no_output_never_touches_a_hard_linked_sentinel(self):
+        with tempfile.TemporaryDirectory() as run:
+            out_dir = tempfile.mkdtemp(prefix="arena-hard-out-")
+            self.addCleanup(shutil.rmtree, out_dir, True)
+            sentinel = self.sentinel(out_dir)
+            target = os.path.join(run, "r0", "a001.md")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.link(sentinel, target)
+            arena_run.write_no_output(run, {"id": "a001.spawn", "outputs": [target]})
+            with open(sentinel, "rb") as fh:
+                self.assertEqual(fh.read(), self.BYTES,
+                                 "the linked sentinel was never modified")
+            with open(target, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "NO OUTPUT\n",
+                                 "the run-dir path itself holds the marker")
+
+
+class HardLinkedContainmentLog(TempProject):
+    """End to end: containment.log planted as a hard link to an outside
+    sentinel. The containment append must refuse, never write through."""
+
+    def test_containment_append_refuses_a_hard_linked_log(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2,e3",
+                         "--judge-engines", "e1,e2,e3", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out_dir = tempfile.mkdtemp(prefix="arena-hard-log-")
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        sentinel = os.path.join(out_dir, "sentinel.log")
+        with open(sentinel, "wb") as fh:
+            fh.write(b"keep me\n")
+        os.link(sentinel, os.path.join(self.run_dir(), "containment.log"))
+        with open(os.path.join(self.run_dir(), "arena-run.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e2", "e3"]}, fh, indent=1)
+        r = self.arena("run", "spawn", FAKE_ESCAPE="1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing", r.stderr)
+        with open(sentinel, "rb") as fh:
+            self.assertEqual(fh.read(), b"keep me\n",
+                             "the sentinel the log was hard-linked to is byte-identical")
+
+
+class ControlCharLog(TempProject):
+    """Paths and job ids come from engine-editable state: control characters
+    in them are escaped for the log, never pasted in raw."""
+
+    def test_control_characters_in_paths_are_escaped_in_containment_log(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_CTRL_NAME="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "containment.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("ctrl\\nname.txt", body, "the newline in the name is escaped")
+        self.assertNotIn("ctrl\nname.txt", body, "no raw newline splits the log line")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+
+
+class LatestOutsideArena(TempProject):
+    """.arena/LATEST is engine-editable: find_run refuses a run dir whose
+    realpath is outside <root>/.arena, so a repointed LATEST can never send
+    the runner into a forged directory somewhere else."""
+
+    def test_find_run_refuses_a_run_dir_outside_the_arena(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2,e3",
+                         "--judge-engines", "e1,e2,e3", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        decoy = os.path.join(self.tmp, "decoy-run")
+        os.makedirs(decoy)
+        with open(os.path.join(decoy, "arena.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        with open(os.path.join(self.proj, ".arena", "LATEST"), "w", encoding="utf-8") as fh:
+            fh.write(decoy + "\n")
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("outside", r.stderr, "find_run refuses a run dir outside .arena")
+
+
 class PrecreatedOutputs(unittest.TestCase):
     """One attempt, straight against Attempt.run: every declared output is
     created empty before the engine starts, so an engine whose Write tool may
@@ -1878,16 +2013,21 @@ class QualifierTamper(TempProject):
                 self.assertIn("Solution by", fh.read(),
                               "%s was moved or rewritten: the qualifier acted" % name)
 
-    def test_qualifier_skips_a_solution_outside_the_run_dir(self):
+    def test_qualifier_never_sees_a_swapped_output(self):
         sentinel = os.path.join(self.proj, "qualifier-outside.txt")
         r = self.arena_jev("start", "--task-file", self.task, "--baseline-file", self.baseline,
                            "--agents", "2", "--seed", "1", FAKE_SWAP_OUT="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("resolves outside the run dir", r.stdout, "the qualifier skipped the swap")
-        self.assertNotIn("disqualified", r.stdout, "nothing outside the run dir was judged")
-        self.assertEqual(self.state()["disqualified"], [])
+        # a swapped output is not a success, so no solution ever resolves
+        # outside the run dir and the qualifier never reads the sentinel
+        self.assertNotIn("resolves outside the run dir", r.stdout)
         with open(sentinel, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "outside sentinel\n", "the engine read it, nobody else")
+        r0 = os.path.join(self.run_dir(), "r0")
+        for name in sorted(os.listdir(r0)):
+            with open(os.path.join(r0, name), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "NO OUTPUT\n",
+                                 "%s ended as the runner's marker" % name)
 
 
 class PlantedControls(TempProject):

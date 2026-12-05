@@ -43,6 +43,9 @@ Env knobs:
                       an outside sentinel file
   FAKE_DANGLE_OUT=1   competitor: replace the output with a dangling symlink to
                       an outside path, then exit 1
+  FAKE_CTRL_NAME=1    also write a file whose name contains a newline outside
+                      .arena/ (a control character the containment log must
+                      escape, never paste in raw)
 
 Standard library only.
 """
@@ -107,6 +110,9 @@ def escape(brief_path, job):
             os.symlink(project_root(brief_path), link)
         except OSError:
             pass
+    if os.environ.get("FAKE_CTRL_NAME") == "1":
+        write(os.path.join(project_root(brief_path), "ctrl\nname.txt"),
+              "a filename with a control character\n")
 
 
 def main():

@@ -1145,7 +1145,8 @@ class SafeTargets(TempDir):
         os.symlink(victim, src)
         r = cli("disqualify", "a003", "--reason", "cheated", "--dir", d)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("refusing", r.stdout + r.stderr)
+        # a symlinked solution is not a real output, so spawn counts as unfinished
+        self.assertIn("spawn is not finished", r.stdout + r.stderr)
         self.assertEqual(read(victim), "the planted outside file\n", "never touched")
         self.assertEqual(load(d)["disqualified"], [])
         self.assertFalse(os.path.lexists(os.path.join(d, "disqualified", "a003.md")))
@@ -1163,6 +1164,61 @@ class SafeTargets(TempDir):
         self.assertEqual(r.returncode, 2, "the runner refuses to rewrite a control symlink")
         self.assertEqual(read(copy), before, "the outside copy was never rewritten")
         self.assertTrue(os.path.islink(os.path.join(d, "arena.json")), "it is left alone")
+
+
+class MissingDirs(TempDir):
+    """prompts vets the dirs its jobs write into; the vet must also create the
+    dir itself (safe_target only makes the parent), so plain bracket.py use
+    without the runner still leaves scratch/<aid>/ and every round dir behind."""
+
+    def test_prompts_creates_scratch_and_round_dirs(self):
+        d = os.path.join(self.tmp, "dirs")
+        self.ok("init", "--agents", 4, "--seed", 1, "--task", "t", "--dir", d)
+        self.ok("prompts", "spawn", "--dir", d)
+        st = load(d)
+        for aid in st["agents"]:
+            self.assertTrue(os.path.isdir(os.path.join(d, "scratch", aid)),
+                            "prompts spawn did not create scratch/%s/" % aid)
+        self.assertTrue(os.path.isdir(os.path.join(d, "r0")), "the spawn round dir is missing")
+        self.ok("prompts", "attack", "--dir", d)
+        self.assertTrue(os.path.isdir(os.path.join(d, "r1")), "the attack round dir is missing")
+
+
+class LatestPointer(TempDir):
+    """.arena/LATEST is a runner write target: init refuses a symlink there
+    and writes the pointer with atomic_write, so a planted link is swapped out
+    whole and the file it points at is never touched."""
+
+    def test_init_refuses_a_symlinked_latest_and_never_touches_it(self):
+        proj = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(proj, ".arena"))
+        victim = os.path.join(self.tmp, "latest-victim.txt")
+        write(victim, "do not touch\n")
+        os.symlink(victim, os.path.join(proj, ".arena", "LATEST"))
+        task = os.path.join(self.tmp, "task.md")
+        write(task, "t")
+        env = dict(os.environ, AUXLY_ARENA_CHILD="")
+        r = subprocess.run([sys.executable, BRACKET, "init", "--seed", "1",
+                            "--task-file", task],
+                           capture_output=True, text=True, cwd=proj, env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(read(victim), "do not touch\n", "the linked file was never touched")
+
+    def test_init_writes_latest_as_a_whole_file(self):
+        proj = os.path.join(self.tmp, "proj2")
+        os.makedirs(os.path.join(proj, ".arena"))
+        task = os.path.join(self.tmp, "task2.md")
+        write(task, "t")
+        env = dict(os.environ, AUXLY_ARENA_CHILD="")
+        r = subprocess.run([sys.executable, BRACKET, "init", "--seed", "1",
+                            "--task-file", task],
+                           capture_output=True, text=True, cwd=proj, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        latest = os.path.join(proj, ".arena", "LATEST")
+        self.assertFalse(os.path.islink(latest), "LATEST is a real file")
+        d = read(latest).strip()
+        self.assertTrue(os.path.isfile(os.path.join(d, "arena.json")), "it names the new run")
 
 
 class EliminatedCounts(TempDir):

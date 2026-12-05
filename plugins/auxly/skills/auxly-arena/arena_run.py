@@ -36,6 +36,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -308,6 +309,14 @@ def find_run(root):
                             "or run auto from the directory init ran in." % latest)
     with open(latest, encoding="utf-8") as fh:
         d = fh.read().strip()
+    # LATEST is engine-editable: accept only a run dir that really lives in
+    # this project's .arena, so a repointed pointer can never send the runner
+    # into a forged directory somewhere else.
+    run_real = os.path.realpath(d)
+    arena_real = os.path.realpath(os.path.join(root, ROOT_DIR))
+    if not (run_real == arena_real or run_real.startswith(arena_real + os.sep)):
+        raise ArenaRunError("%s names %s, outside %s; refusing to run there"
+                            % (latest, d, ROOT_DIR))
     if not os.path.isfile(os.path.join(d, "arena.json")):
         raise ArenaRunError("%s names a run with no arena.json in it" % latest)
     return d
@@ -433,6 +442,29 @@ def atomic_write(path, text):
         except OSError:
             pass
         raise
+
+
+def _esc(text):
+    """Escape control characters for one log line: paths and job ids come from
+    engine-editable state, so a newline in them must never split the line."""
+    return text.encode("unicode_escape").decode("ascii")
+
+
+def safe_append(run_dir, path, text):
+    """Append text to a runner log inside the run dir. safe_target vets the
+    path, O_NOFOLLOW refuses a planted symlink, and the open fd is refused
+    unless it is a lone regular file, so a hard link planted at the log is
+    never appended to and the file it links stays byte-identical."""
+    safe_target(run_dir, path)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ArenaRunError("refusing to append to %s: it is not a lone regular "
+                                "file (a hard link is planted there)" % path)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 # ------------------------------------------------------- control file hashes
@@ -577,6 +609,22 @@ def inside_run(run_dir, path):
     return p == run or p.startswith(run + os.sep)
 
 
+def real_output(run_dir, path):
+    """True only for a real engine answer: not a symlink, a lone regular file
+    (st_nlink == 1, so a planted hard link to an outside file counts out),
+    non-empty, and resolving inside the run dir. A symlink at path fails the
+    lstat link test; a hard link fails the nlink test; both keep the runner
+    from ever reading a file an engine redirected."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) \
+            or st.st_nlink != 1 or st.st_size == 0:
+        return False
+    return inside_run(run_dir, path)
+
+
 def build_cmd(eng, brief_path):
     line = BRIEF_LINE % brief_path
     filled = [_expand(x).replace("{prompt}", line).replace("{brief}", brief_path)
@@ -597,17 +645,37 @@ class Attempt:
         self.sem = sem
         self.log = os.path.join(run_dir, "logs", "%s.%s.%d.log" % (job["id"], eng["name"], n))
 
+    def open_log(self):
+        """Create this attempt's log as a fresh lone regular file, open for
+        writing. O_NOFOLLOW refuses a planted symlink and the fstat refuses a
+        planted hard link (st_nlink != 1) BEFORE anything is truncated, so the
+        linked file is never touched; the ftruncate then empties only our own
+        lone file, like the old truncating open did."""
+        fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ArenaRunError("refusing to write %s: it is not a lone regular "
+                                    "file (a hard link is planted there)" % self.log)
+            os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "w", encoding="utf-8")
+
     def run(self, env_base):
         safe_target(self.run_dir, self.log)    # refuses a planted logs symlink
         bad = [p for p in self.job["outputs"] if not inside_run(self.run_dir, p)]
         if bad:
             # Refuse before pre-creating, truncating or deleting anything.
-            with open(self.log, "w", encoding="utf-8") as lh:
+            with self.open_log() as lh:
                 lh.write("arena_run: job %s refused: output(s) outside the run dir: %s\n"
-                         % (self.job["id"], ", ".join(bad)))
+                         % (_esc(self.job["id"]), ", ".join(bad)))
             return False, False
         for p in self.job["outputs"]:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
+            # vet every output as a write target: a symlink planted at it,
+            # inside or outside the run dir, is an error, never a write
+            safe_target(self.run_dir, p)
         eng = self.eng
         env = dict(env_base)
         pre = {}                                   # outputs a previous attempt left behind
@@ -617,9 +685,12 @@ class Attempt:
             except OSError:
                 pass
         with self.sem:
-            with open(self.log, "w", encoding="utf-8") as lh:
-                # Every output is created empty before the engine starts. An
-                # engine restricted to file tools (claude --tools
+            with self.open_log() as lh:
+                # Every output is created empty before the engine starts: the
+                # empty file is swapped in whole via atomic_write, so a symlink
+                # or hard link an engine plants at the path between the vet and
+                # this write is replaced, never truncated through. An engine
+                # restricted to file tools (claude --tools
                 # Read,Write,Edit,Glob,Grep) waits for an approval nobody can
                 # give when its Write tool has to CREATE a file, and finishes
                 # in seconds when the file is already there. An empty file is
@@ -627,10 +698,9 @@ class Attempt:
                 # done, so a leftover empty file never passes for an answer.
                 for p in self.job["outputs"]:
                     try:
-                        with open(p, "w", encoding="utf-8"):
-                            pass
+                        atomic_write(p, "")
                     except OSError as e:
-                        lh.write("arena_run: could not create %s: %s\n" % (p, e))
+                        lh.write("arena_run: could not create %s: %s\n" % (_esc(p), e))
                         return False, False
                 try:
                     proc = subprocess.Popen(
@@ -650,9 +720,11 @@ class Attempt:
                     except (ProcessLookupError, PermissionError, OSError):
                         proc.kill()
                     proc.wait()
-        # A success needs exit 0, no timeout, and every output present and non-empty.
+        # A success needs exit 0, no timeout, and every output a real, lone,
+        # non-empty regular file inside the run dir: not a symlink and not a
+        # hard link to anything an engine redirected.
         ok = (not timed_out and proc.returncode == 0
-              and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in self.job["outputs"]))
+              and all(real_output(self.run_dir, p) for p in self.job["outputs"]))
         if not ok:
             for p in self.job["outputs"]:          # drop partial output before the retry
                 try:
@@ -671,8 +743,12 @@ class Attempt:
     def triage(self):
         """Why did this attempt fail? 'limit' skips the retry on the same engine.
         Local rules only: the log tail may contain tokens, so it never goes to
-        jev or anywhere else."""
+        jev or anywhere else. The log is read only while it is still the lone
+        regular file this attempt created."""
         try:
+            st = os.lstat(self.log)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return "failed"
             with open(self.log, encoding="utf-8", errors="replace") as fh:
                 fh.seek(max(0, os.path.getsize(self.log) - 4000))
                 tail = fh.read()[-4000:]
@@ -774,13 +850,14 @@ def _written_families(state, writers, judge_id, aid, fams):
 
 def write_no_output(run_dir, job):
     """Mark a failed competitor job's outputs as NO OUTPUT (bracket.py counts
-    only a non-empty file as done). Every target passes safe_target first: an
-    engine that planted a symlink gets a refusal, never a write through it."""
+    only a non-empty file as done). Every target passes safe_target first, and
+    the write is atomic_write: a planted symlink or hard link is swapped out
+    whole, never truncated or appended through, so a file the engine linked to
+    the target stays byte-identical."""
     for p in job["outputs"]:
         safe_target(run_dir, p)
     for p in job["outputs"]:
-        with open(p, "w", encoding="utf-8") as fh:
-            fh.write("NO OUTPUT\n")
+        atomic_write(p, "NO OUTPUT\n")
 
 
 def execute(root, run_dir, jobs, meta, stats, writers=None):
@@ -836,11 +913,10 @@ def execute(root, run_dir, jobs, meta, stats, writers=None):
                 if role in ("judge", "final") and family_of(fams, name) in comp:
                     with lock:
                         stats["conflicts"] = stats.get("conflicts", 0) + 1
-                        clog = safe_target(run_dir, os.path.join(run_dir, "conflicts.log"))
-                        with open(clog, "a", encoding="utf-8") as fh:
-                            fh.write("%s: %s completed on %s, whose family a competitor "
-                                     "also runs\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
-                                                      job["id"], name))
+                        safe_append(run_dir, os.path.join(run_dir, "conflicts.log"),
+                                    "%s: %s completed on %s, whose family a competitor "
+                                    "also runs\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                     _esc(job["id"]), name))
                     print("WARNING conflict: %s completed on %s, whose family a competitor "
                           "also runs (see conflicts.log)" % (job["id"], name), flush=True)
                 return
@@ -909,14 +985,15 @@ def check_containment(root, run_dir, before, label, found):
     if not diffs and not truncated:
         return
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    clog = safe_target(run_dir, os.path.join(run_dir, "containment.log"))
-    with open(clog, "a", encoding="utf-8") as fh:
-        if diffs:
-            fh.write("%s %s: %d difference(s) outside %s\n" % (stamp, label, len(diffs), ROOT_DIR))
-            for d in diffs:
-                fh.write("  %s\n" % d)
-        if truncated:
-            fh.write("%s %s: containment check partial (listing truncated)\n" % (stamp, label))
+    lines = []
+    if diffs:
+        lines.append("%s %s: %d difference(s) outside %s" % (stamp, label, len(diffs), ROOT_DIR))
+        for d in diffs:
+            lines.append("  %s" % _esc(d))       # diff rows carry engine-made paths
+    if truncated:
+        lines.append("%s %s: containment check partial (listing truncated)" % (stamp, label))
+    safe_append(run_dir, os.path.join(run_dir, "containment.log"),
+                "".join(line + "\n" for line in lines))
     found.extend(diffs)
     if truncated:
         found.append("containment check partial (listing truncated)")
@@ -950,7 +1027,7 @@ def qualifier(root, run_dir, meta, hashes=None):
             print("qualifier: skipping %s: %s resolves outside the run dir"
                   % (aid, sol), flush=True)
             continue
-        if not (os.path.isfile(sol) and os.path.getsize(sol) > 0):
+        if not real_output(run_dir, sol):
             continue
         with open(sol, encoding="utf-8", errors="replace") as fh:
             body = fh.read()
