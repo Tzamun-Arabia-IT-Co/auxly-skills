@@ -1,0 +1,16 @@
+auxly-arena
+
+Derived from the arena-skill by Jake Schincariol, version 1.0.0, licensed
+under the MIT License.
+https://github.com/Jakeschincariol/arena-skill
+
+bracket.py, rubric.md, strategies.json and the five prompt templates in
+SKILL.md derive from that upstream project. The upstream licence text is in
+LICENSE.upstream.
+
+Modifications in this fork:
+- multi-engine runner (arena_run.py) that executes jobs on external AI CLIs
+- engine dealing across competitors and cross-engine judging
+- the qualifier step (automatic disqualification of empty or off-topic solutions)
+- data classes (public / customer / region) with per-engine data restrictions
+- a recursion guard so an arena job cannot start another arena

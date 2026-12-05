@@ -7,3 +7,4 @@ auxly-dash/
 llm-council/
 auxly-council/
 *.tmp
+.pytest_cache/

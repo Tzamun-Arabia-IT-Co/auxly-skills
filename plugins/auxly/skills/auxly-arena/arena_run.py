@@ -1,0 +1,1150 @@
+#!/usr/bin/env python3
+"""arena_run.py: execute auxly-arena jobs on external AI CLIs.
+
+The orchestrating session spends almost nothing: this script reads what
+bracket.py says is next, spawns the right engine CLI for every job, retries
+failures on other engines, checks that nothing leaks outside .arena/, and
+prints one summary line at the end.
+
+    arena_run.py engines [--data public|customer|region] [--json]
+    arena_run.py start --task-file F [--baseline-file F] [--agents N | --quick]
+                     [--seed S] [--data D] [--engines a,b] [--no-jev] [--max-parallel N]
+    arena_run.py auto [--no-jev] [--max-parallel N]
+    arena_run.py run <phase>
+    arena_run.py size [--data public|customer|region] [--no-jev] "<task text>"
+
+Engine roster: $AUXLY_ARENA_ENGINES (a JSON file), else
+~/.config/auxly-arena/engines.json, else generic CLIs auto-detected on PATH.
+See engines.example.json for the schema.
+
+Every engine process runs in the arena run directory with AUXLY_ARENA_CHILD=1
+and DELEGATE_CHILD=1, stdin at /dev/null, in its own process group. bracket.py
+owns the briefs and the state; this script never edits them.
+
+Every declared output file is created empty before its engine starts: an engine
+restricted to file tools waits for an approval nobody can give when its Write
+tool has to CREATE a file, and finishes in seconds when the file is already
+there. An empty file is never a result, so nothing changes for the bracket.
+
+Python 3.9+, standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BRACKET = os.path.join(HERE, "bracket.py")
+CONFIG_PATH = os.path.expanduser(os.path.join("~", ".config", "auxly-arena", "engines.json"))
+ROOT_DIR = ".arena"
+LATEST = "LATEST"
+META_FILE = "arena-run.json"
+DATA_CLASSES = ("public", "customer", "region")
+DEFAULT_MAX_PARALLEL = 4
+PHASES = ("spawn", "attack", "defend", "judge", "final")
+REPAIR_ROUNDS = 2          # rejected-verdict repairs per judge job before auto stops
+SNAPSHOT_LIMIT = 200000    # containment walk stops here and says so
+# A job's role maps to the engine role that may run it: attackers and defenders
+# are competitors too. "final" jobs are judged like judges.
+JOB_ROLES = {"competitor": "competitor", "attacker": "competitor",
+             "defender": "competitor", "judge": "judge", "final": "final"}
+DEFAULT_ROLES = ["competitor", "judge", "final"]
+BRIEF_LINE = "Read %s and follow it exactly. It is your whole brief."
+# Headless invocation per generic CLI, in the spirit of the auxly-council
+# runner (reused ideas, no import). {prompt} is the one-line instruction.
+# An arena job only reads its brief and writes its outputs in the run dir, so
+# each CLI gets the least privilege it supports; only entries with a verified
+# restriction flag are narrowed.
+DETECT = (
+    ("claude", ["claude", "-p", "{prompt}", "--tools", "Read,Write,Edit,Glob,Grep",
+                "--permission-mode", "acceptEdits"]),
+    ("codex", ["codex", "exec", "--skip-git-repo-check", "--full-auto", "{prompt}"]),
+    ("gemini", ["gemini", "--yolo", "-p", "{prompt}"]),
+    ("agy", ["agy", "--dangerously-skip-permissions", "--print", "{prompt}"]),
+    ("opencode", ["opencode", "run", "{prompt}"]),
+    ("kimi", ["kimi", "--yolo", "-p", "{prompt}"]),
+    ("qwen", ["qwen", "-y", "-p", "{prompt}"]),
+)
+QUALIFIER_QUESTION = "Is this solution empty, off-topic, or clearly not an answer to the task?"
+TRIAGE_OPTIONS = {
+    "done": "the engine finished but wrote nothing usable",
+    "failed": "the engine crashed or errored",
+    "limit": "a rate or usage limit stopped it",
+    "stuck": "it hung or repeated itself until it was killed",
+}
+
+
+class ArenaRunError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- the roster
+
+def _expand(text):
+    return os.path.expandvars(os.path.expanduser(text))
+
+
+def _string_list(name, raw, key, default):
+    """The default applies only when the key is absent; anything that is not a
+    list of strings (including []) is an error, so the caller can drop the
+    engine instead of guessing."""
+    val = raw.get(key, default)
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ArenaRunError("engine '%s': %s must be a list of strings" % (name, key))
+    return list(val)
+
+
+def norm_engine(name, raw):
+    if not isinstance(raw, dict):
+        raise ArenaRunError("engine '%s' must be an object" % name)
+    cmd = raw.get("cmd")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+        raise ArenaRunError("engine '%s' needs a cmd list of strings" % name)
+    mp = raw.get("max_parallel", 2)
+    if isinstance(mp, bool) or not isinstance(mp, int) or mp < 1:
+        raise ArenaRunError("engine '%s': max_parallel must be a positive integer, got %r"
+                            % (name, mp))
+    tm = raw.get("timeout_min", 20)
+    if isinstance(tm, bool) or not isinstance(tm, (int, float)) or tm <= 0:
+        raise ArenaRunError("engine '%s': timeout_min must be a positive number, got %r"
+                            % (name, tm))
+    fam = raw.get("family", name)              # default: each engine is its own family
+    if not isinstance(fam, str):
+        raise ArenaRunError("engine '%s': family must be a string, got %r" % (name, fam))
+    return {
+        "name": name,
+        "cmd": cmd,
+        "max_parallel": mp,
+        "timeout_min": float(tm),
+        "data": _string_list(name, raw, "data", ["public"]),
+        "roles": _string_list(name, raw, "roles", DEFAULT_ROLES),
+        "family": fam,
+        "quota_match": raw.get("quota_match"),
+        "enabled": raw.get("enabled") is not False,
+    }
+
+
+def load_roster():
+    """$AUXLY_ARENA_ENGINES, else ~/.config/auxly-arena/engines.json, else PATH scan."""
+    path = os.environ.get("AUXLY_ARENA_ENGINES")
+    if path:
+        if not os.path.isfile(path):
+            raise ArenaRunError("AUXLY_ARENA_ENGINES points at a missing file: %s" % path)
+    elif os.path.isfile(CONFIG_PATH):
+        path = CONFIG_PATH
+    if path:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        engines = {}
+        for name, raw in (data.get("engines") or {}).items():
+            if name.startswith("_"):
+                continue
+            try:
+                engines[name] = norm_engine(name, raw)
+            except ArenaRunError as e:                 # unusable, but the rest goes on
+                print("warning: engine '%s' is unusable and was skipped: %s"
+                      % (name, e), file=sys.stderr)
+        try:
+            mp = int(data.get("max_parallel", DEFAULT_MAX_PARALLEL))
+        except (TypeError, ValueError):
+            mp = DEFAULT_MAX_PARALLEL      # a bad roster cap must not crash the load
+        return {
+            "engines": engines,
+            "judges": [str(j) for j in (data.get("judges") or [])],
+            "final": data.get("final"),
+            "max_parallel": max(1, mp),
+        }
+    engines = {}
+    for name, cmd in DETECT:
+        exe = _expand(cmd[0])
+        found = os.path.isfile(exe) if os.path.isabs(exe) else shutil.which(exe)
+        if found:
+            engines[name] = norm_engine(name, {"cmd": cmd, "data": ["public"]})
+    return {"engines": engines, "judges": [], "final": None,
+            "max_parallel": DEFAULT_MAX_PARALLEL}
+
+
+def resolves(eng):
+    exe = _expand(eng["cmd"][0])
+    if os.path.isabs(exe):
+        return os.path.isfile(exe) and os.access(exe, os.X_OK)
+    return shutil.which(exe) is not None
+
+
+def usable(eng, data):
+    return eng["enabled"] and data in eng["data"] and resolves(eng)
+
+
+def quota_blocked(roster, engines):
+    """Engine names whose ai-spend row shows 98% or more. Ignored when ai-spend
+    is absent or fails; engines without a quota_match are never blocked."""
+    wanted = {n: e["quota_match"] for n, e in engines.items() if e["quota_match"]}
+    if not wanted or shutil.which("ai-spend") is None:
+        return set()
+    try:
+        r = subprocess.run(["ai-spend", "-once"], capture_output=True, text=True, timeout=60)
+    except Exception:
+        return set()
+    blocked = set()
+    for name, pattern in wanted.items():
+        for line in r.stdout.splitlines():
+            if re.search(pattern, line):
+                pct = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+                if pct and float(pct.group(1)) >= 98:
+                    blocked.add(name)
+                break
+    return blocked
+
+
+def usable_engines(roster, data, use_quota=True):
+    engines = {n: e for n, e in roster["engines"].items() if usable(e, data)}
+    if use_quota:
+        for n in quota_blocked(roster, engines):
+            del engines[n]
+    return engines
+
+
+def usable_for_role(engines, role):
+    return [n for n, e in engines.items() if role in e["roles"]]
+
+
+def engine_role(job, engines):
+    """The engine role a job needs. A final job runs on the final engine start
+    chose and recorded (arena.json final_engine) whenever that engine is usable
+    -- through its final role, or through the judge role when it has none --
+    and a different final-role engine is never swapped in for it. Only when the
+    recorded engine is unusable and no usable engine has the final role does the
+    job fall back to the judge role (start then runs the last check on a judge
+    engine, so the final phase must accept one)."""
+    role = JOB_ROLES[job["role"]]
+    if role == "final":
+        rec = job.get("engine")
+        if rec in engines:
+            return "final" if "final" in engines[rec]["roles"] else "judge"
+        return "final" if usable_for_role(engines, "final") else "judge"
+    return role
+
+
+def role_pool(job, engines, judges=None):
+    """(role, pool): the engine role a job needs and the engines that may run it,
+    best first. For judge and final jobs the roster's judges list -- intersected
+    with usable, role-capable engines -- fills the front of the pool; any other
+    role-capable engine comes after, in roster order."""
+    role = engine_role(job, engines)
+    pool = usable_for_role(engines, role)
+    if role in ("judge", "final") and judges:
+        front = [n for n in judges if n in pool]
+        pool = front + [n for n in pool if n not in front]
+    return role, pool
+
+
+# ---------------------------------------------------------------- bracket io
+
+def family_of(fams, name):
+    return fams.get(name, name)
+
+
+def family_map(state, roster=None):
+    """Engine name -> model family. The map bracket.py init recorded wins only
+    for engines the current roster no longer knows; roster families (which
+    default to the engine's own name) are the live truth."""
+    fams = dict(state.get("families") or {})
+    for n, e in ((roster or {}).get("engines") or {}).items():
+        fams[n] = e.get("family", n)
+    return fams
+
+
+def bracket(root, *args, cwd=None):
+    r = subprocess.run([sys.executable, BRACKET] + [str(a) for a in args],
+                       cwd=cwd or root, capture_output=True, text=True)
+    return r
+
+
+def bracket_ok(root, *args):
+    r = bracket(root, *args)
+    if r.returncode != 0:
+        raise ArenaRunError("bracket.py %s failed:\n%s%s"
+                            % (" ".join(map(str, args)), r.stdout, r.stderr))
+    return r.stdout
+
+
+def find_run(root):
+    latest = os.path.join(root, ROOT_DIR, LATEST)
+    if not os.path.isfile(latest):
+        raise ArenaRunError("no arena here: %s does not exist. Run start first, "
+                            "or run auto from the directory init ran in." % latest)
+    with open(latest, encoding="utf-8") as fh:
+        d = fh.read().strip()
+    if not os.path.isfile(os.path.join(d, "arena.json")):
+        raise ArenaRunError("%s names a run with no arena.json in it" % latest)
+    return d
+
+
+def load_state(run_dir):
+    with open(os.path.join(run_dir, "arena.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def load_meta(run_dir, no_jev=None, max_parallel=None):
+    """Read <run>/arena-run.json, which start writes before any job runs. Fail
+    closed: a missing or unreadable file is an error, never a silent default
+    to public data with jev enabled."""
+    path = os.path.join(run_dir, META_FILE)
+    if not os.path.isfile(path):
+        raise ArenaRunError(
+            "%s is missing in %s: start writes it before running any job, so the "
+            "data class cannot be known; re-run start instead of guessing"
+            % (META_FILE, run_dir))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except ValueError as e:
+        raise ArenaRunError("%s in %s is not valid JSON (%s); fix it or re-run start"
+                            % (META_FILE, run_dir, e))
+    if meta.get("data") not in DATA_CLASSES:
+        raise ArenaRunError("%s in %s names no known data class (%r); re-run start"
+                            % (META_FILE, run_dir, meta.get("data")))
+    if no_jev:
+        meta["no_jev"] = True
+    meta["roster"] = load_roster()
+    meta["engines"] = usable_engines(meta["roster"], meta["data"])
+    meta["max_parallel"] = max(1, int(max_parallel or meta.get("max_parallel")
+                                     or meta["roster"]["max_parallel"] or DEFAULT_MAX_PARALLEL))
+    return meta
+
+
+def save_meta(run_dir, meta):
+    """Persist only what resume needs: data class, jev flag, concurrency cap and
+    engine NAMES. Never a resolved command definition -- no engine command
+    belongs in the project (it would leak absolute paths into the run)."""
+    eng = meta.get("engines")
+    names = sorted(eng) if isinstance(eng, dict) else [str(n) for n in (eng or [])]
+    doc = {"data": meta.get("data"), "no_jev": bool(meta.get("no_jev")),
+           "max_parallel": meta.get("max_parallel"), "engines": names}
+    with open(os.path.join(run_dir, META_FILE), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1)
+        fh.write("\n")
+
+
+def load_writers(run_dir):
+    """output path -> engine that wrote it, persisted across phases and
+    invocations in <run>/writers.json so resume keeps the knowledge."""
+    path = os.path.join(run_dir, "writers.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                return {str(k): str(v) for k, v in d.items()}
+        except (ValueError, OSError):
+            pass
+    return {}
+
+
+def save_writers(run_dir, writers):
+    with open(os.path.join(run_dir, "writers.json"), "w", encoding="utf-8") as fh:
+        json.dump(writers, fh, indent=1)
+        fh.write("\n")
+
+
+# ---------------------------------------------------------------- jev
+
+def jev_raw(run_dir, state, args):
+    """Run jev with the untrusted state written to a temp file under run_dir
+    (the system temp dir when there is no run yet, e.g. for size), passed via
+    the documented --state-file option, so a leading '-' in task text, a
+    solution or a log tail can never be read as an option."""
+    if shutil.which("jev") is None:
+        return None
+    fh = tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="jev-state-",
+                                     suffix=".txt", dir=run_dir, delete=False)
+    try:
+        with fh:
+            fh.write(state)
+        try:
+            r = subprocess.run(["jev", "--state-file", fh.name] + args,
+                               capture_output=True, text=True, timeout=30)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        return r.stdout.strip()
+    finally:
+        try:
+            os.unlink(fh.name)
+        except OSError:
+            pass
+
+
+def _nested_answer(data):
+    """Real jev prints {"answers": {"<q>": {...}}, ...}; return the first answer
+    object. Anything else (the old flat shape, a bare number) comes back as-is."""
+    if isinstance(data, dict) and isinstance(data.get("answers"), dict) and data["answers"]:
+        first = next(iter(data["answers"].values()))
+        return first if isinstance(first, dict) else {}
+    return data
+
+
+def jev_noul(state, question, run_dir=None):
+    """Probability 0..1, or None when jev is absent or fails. Reads the nested
+    {"answers": {"q": {"noul": x}}} shape and falls back to a bare float."""
+    out = jev_raw(run_dir, state, ["noul", question])
+    if out is None:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    ans = _nested_answer(data)
+    if isinstance(ans, dict):
+        v = ans.get("noul")
+    else:
+        v = data                                  # a bare JSON number
+    if v is None:
+        try:
+            v = float(out)                         # old shape: a bare float on stdout
+        except ValueError:
+            return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return min(1.0, max(0.0, v))
+
+
+def jev_choice(state, question, options, run_dir=None):
+    """(key, confidence); ("", 0) when jev is absent or fails. Reads the nested
+    {"answers": {"q": {"choice", "confidence"}}} shape and falls back to the old
+    top-level {"choice", "confidence"} shape."""
+    args = ["choice", question] + ["%s=%s" % (k, v) for k, v in options.items()]
+    out = jev_raw(run_dir, state, args)
+    if out:
+        try:
+            data = json.loads(out)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            ans = _nested_answer(data)
+            if isinstance(ans, dict):
+                try:
+                    conf = float(ans.get("confidence"))
+                except (TypeError, ValueError):
+                    conf = 0.0                     # a non-numeric confidence parses as 0.0
+                return str(ans.get("choice") or ""), conf
+    return "", 0.0
+
+
+def jev_ready(meta):
+    return not meta["no_jev"] and meta["data"] == "public" and shutil.which("jev") is not None
+
+
+# ---------------------------------------------------------------- engines
+
+def build_cmd(eng, brief_path):
+    line = BRIEF_LINE % brief_path
+    filled = [_expand(x).replace("{prompt}", line).replace("{brief}", brief_path)
+              for x in eng["cmd"]]
+    if not any("{prompt}" in x or "{brief}" in x for x in eng["cmd"]):
+        filled.append(line)
+    return filled
+
+
+class Attempt:
+    """One engine process for one job. engine semaphore held while it runs."""
+
+    def __init__(self, run_dir, job, eng, n, sem):
+        self.run_dir = run_dir
+        self.job = job
+        self.eng = eng
+        self.n = n
+        self.sem = sem
+        self.log = os.path.join(run_dir, "logs", "%s.%s.%d.log" % (job["id"], eng["name"], n))
+
+    def run(self, env_base):
+        for p in self.job["outputs"]:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+        os.makedirs(os.path.dirname(self.log), exist_ok=True)
+        eng = self.eng
+        env = dict(env_base)
+        pre = {}                                   # outputs a previous attempt left behind
+        for p in self.job["outputs"]:
+            try:
+                pre[p] = os.stat(p).st_mtime_ns
+            except OSError:
+                pass
+        with self.sem:
+            with open(self.log, "w", encoding="utf-8") as lh:
+                # Every output is created empty before the engine starts. An
+                # engine restricted to file tools (claude --tools
+                # Read,Write,Edit,Glob,Grep) waits for an approval nobody can
+                # give when its Write tool has to CREATE a file, and finishes
+                # in seconds when the file is already there. An empty file is
+                # not a result: bracket.py counts only a non-empty output as
+                # done, so a leftover empty file never passes for an answer.
+                for p in self.job["outputs"]:
+                    try:
+                        with open(p, "w", encoding="utf-8"):
+                            pass
+                    except OSError as e:
+                        lh.write("arena_run: could not create %s: %s\n" % (p, e))
+                        return False, False
+                try:
+                    proc = subprocess.Popen(
+                        build_cmd(eng, self.job["prompt"]),
+                        cwd=self.run_dir, env=env, stdin=subprocess.DEVNULL,
+                        stdout=lh, stderr=subprocess.STDOUT, start_new_session=True)
+                except OSError as e:               # binary gone or won't exec
+                    lh.write("arena_run: could not start %s: %s\n" % (eng["name"], e))
+                    return False, False
+                try:
+                    proc.wait(timeout=eng["timeout_min"] * 60)
+                    timed_out = False
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        proc.kill()
+                    proc.wait()
+        # A success needs exit 0, no timeout, and every output present and non-empty.
+        ok = (not timed_out and proc.returncode == 0
+              and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in self.job["outputs"]))
+        if not ok:
+            for p in self.job["outputs"]:          # drop partial output before the retry
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                # The empty file this attempt pre-created counts as created by
+                # it, so it goes too: an empty output is never a result.
+                if p not in pre or st.st_mtime_ns != pre[p] or st.st_size == 0:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+        return ok, timed_out
+
+    def triage(self):
+        """Why did this attempt fail? 'limit' skips the retry on the same engine."""
+        try:
+            with open(self.log, encoding="utf-8", errors="replace") as fh:
+                fh.seek(max(0, os.path.getsize(self.log) - 4000))
+                tail = fh.read()[-4000:]
+        except OSError:
+            tail = ""
+        key, conf = jev_choice(tail, "An arena job's engine process failed. What happened?",
+                               TRIAGE_OPTIONS, run_dir=self.run_dir)
+        return key if key in TRIAGE_OPTIONS and conf >= 0.6 else "failed"
+
+
+def attempt_plan(job, engines, data, used=None, rejected=None, judges=None):
+    """Engine names to try in order: the dealt engine, a retry on it, then other
+    engines with the role. Clean engines -- of a FAMILY used by NEITHER
+    competitor of the match and not the family of a rejected verdict's writer --
+    come first, then engines whose family only wrote a rejected verdict,
+    competitor families last. A dealt engine of a competitor's family (for final
+    jobs: the champion's) is skipped for the first clean pool engine, and a
+    competitor-family engine is only ever in the plan because nothing else is
+    left; judge and final jobs get one more fresh engine after that, so a match
+    is never decided by the runner."""
+    role, pool = role_pool(job, engines, judges)
+    if not pool:
+        return []
+    used = used or set()
+    rejected = rejected or set()
+    fam = lambda n: engines[n].get("family", n)
+    clean = [n for n in pool if fam(n) not in used and fam(n) not in rejected]
+    rej = [n for n in pool if fam(n) not in used and fam(n) in rejected]
+    conf = [n for n in pool if fam(n) in used]
+    ranked = clean + rej + conf
+    if job["engine"] in clean or (not clean and job["engine"] in pool):
+        prim = job["engine"]     # clean, or the repair's own pick when nothing clean is left
+    elif clean:
+        prim = clean[0]
+    elif rej:
+        prim = rej[0]
+    else:
+        prim = pool[0]
+    others = [n for n in ranked if n != prim]
+    plan = [prim, prim] + others[:1]
+    if role in ("judge", "final"):
+        plan.append(others[1] if len(others) > 1 else (others[0] if others else prim))
+    return plan
+
+
+def match_sides(state):
+    """Match id -> (agent a, agent b) over every round played so far."""
+    return {m["id"]: (m.get("a"), m.get("b"))
+            for rd in state.get("rounds") or [] for m in rd.get("matches") or []}
+
+
+def conflict_families(job, state, sides, writers=None, fams=None):
+    """The model FAMILIES this job's match competitors fight with: judges avoid
+    them, and the final check avoids the champion's. Uses the engine each
+    competitor was dealt in arena.json AND the engines that actually wrote its
+    solution, attacks or defense files (writers), which can differ after a
+    retry -- compared by family, not by name."""
+    writers = writers or {}
+    fams = fams or {}
+    if job["role"] == "judge":
+        out = set()
+        for a in sides.get(job["id"][:-len(".judge")]) or ():
+            if a not in state["agents"]:
+                continue
+            eng = state["agents"][a].get("engine")
+            if eng:
+                out.add(family_of(fams, eng))
+            out |= _written_families(state, writers, job["id"], a, fams)
+        return out
+    if job["role"] == "final":
+        champ = state.get("champion") or ""
+        if champ in state["agents"]:
+            out = set()
+            eng = state["agents"][champ].get("engine")
+            if eng:
+                out.add(family_of(fams, eng))
+            sol = state["agents"][champ].get("solution")
+            if sol and sol in writers:
+                out.add(family_of(fams, writers[sol]))
+            return out
+    return set()
+
+
+def _written_families(state, writers, judge_id, aid, fams):
+    """Families of the engines that wrote competitor aid's solution and this
+    round's attack, defense and revised-solution files -- the files the judge
+    of that match actually reads (across both sides, every attack file is
+    covered)."""
+    out = set()
+    paths = [state["agents"][aid].get("solution")]
+    mid = judge_id[:-len(".judge")]
+    d = os.path.join(state["dir"], "r%s" % judge_id[1:judge_id.index("-")])
+    for suffix in ("attack.md", "defense.md", "solution.md"):
+        paths.append(os.path.join(d, "%s.%s.%s" % (mid, aid, suffix)))
+    for p in paths:
+        if p and p in writers:
+            out.add(family_of(fams, writers[p]))
+    return out
+
+
+def execute(root, run_dir, jobs, meta, stats, writers=None):
+    """Run every missing job, with the retry ladder. Returns the job ids that
+    ended with NO OUTPUT. Raises ArenaRunError if a judge or final job fails.
+    writers, when given, records which engine wrote each successful output."""
+    engines = meta["engines"]
+    data = meta["data"]
+    judges = (meta.get("roster") or {}).get("judges") or []
+    if writers is None:
+        writers = {}
+    env_base = dict(os.environ, AUXLY_ARENA_CHILD="1", DELEGATE_CHILD="1")
+    sems = {}
+    use_jev = jev_ready(meta)
+    no_output = []
+    lock = threading.Lock()
+    state = load_state(run_dir)
+    sides = match_sides(state)
+    fams = family_map(state, meta.get("roster"))
+
+    def work(job):
+        comp = conflict_families(job, state, sides, writers, fams)
+        rejected = {family_of(fams, writers[p]) for p in job["outputs"] if p in writers}
+        role, pool = role_pool(job, engines, judges)
+        plan = attempt_plan(job, engines, data, used=comp, rejected=rejected, judges=judges)
+        if not plan:
+            raise ArenaRunError("job %s needs role '%s' but no usable engine has it"
+                                % (job["id"], role))
+        i = 0
+        while i < len(plan):
+            name = plan[i]
+            i += 1
+            if family_of(fams, name) in comp and \
+                    not any(family_of(fams, n) not in comp and family_of(fams, n) not in rejected
+                            for n in pool):
+                print("  conflict: %s runs on %s, whose family a competitor also "
+                      "runs (nothing clean left)" % (job["id"], name), flush=True)
+            sem = sems.setdefault(name, threading.BoundedSemaphore(
+                min(engines[name]["max_parallel"], meta["max_parallel"])))
+            att = Attempt(run_dir, job, engines[name], i, sem)
+            ok, timed_out = att.run(env_base)
+            with lock:
+                stats["ran"] += 1
+                stats["per_engine"].setdefault(name, {"ran": 0, "failed": 0})
+                stats["per_engine"][name]["ran"] += 1
+            if ok:
+                if writers is not None:
+                    for p in job["outputs"]:
+                        writers[p] = name
+                if role in ("judge", "final") and family_of(fams, name) in comp:
+                    with lock:
+                        stats["conflicts"] = stats.get("conflicts", 0) + 1
+                        with open(os.path.join(run_dir, "conflicts.log"), "a",
+                                  encoding="utf-8") as fh:
+                            fh.write("%s: %s completed on %s, whose family a competitor "
+                                     "also runs\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                      job["id"], name))
+                    print("WARNING conflict: %s completed on %s, whose family a competitor "
+                          "also runs (see conflicts.log)" % (job["id"], name), flush=True)
+                return
+            with lock:
+                stats["failed"] += 1
+                stats["per_engine"][name]["failed"] += 1
+            why = att.triage() if use_jev else "failed"
+            print("  FAIL %-24s on %s%s (%s)" % (job["id"], name,
+                  ", timed out" if timed_out else "", why), flush=True)
+            if i < len(plan) and plan[i] == name and why == "limit":
+                skip = plan.pop(i)          # do not burn the same rate-limited engine
+                with lock:
+                    stats["skipped"] += 1
+                print("  limit on %s, skipping its retry for %s" % (skip, job["id"]),
+                      flush=True)
+        if job["role"] in ("judge", "final"):
+            raise ArenaRunError(
+                "judge job %s failed on every judge engine (%s); stopping rather than "
+                "deciding the match myself" % (job["id"], ", ".join(plan)))
+        for p in job["outputs"]:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("NO OUTPUT\n")
+        no_output.append(job["id"])
+
+    with ThreadPoolExecutor(max_workers=meta["max_parallel"]) as ex:
+        list(ex.map(work, jobs))
+    return no_output
+
+
+# ---------------------------------------------------------------- containment
+
+def snapshot(root):
+    """(rows, truncated): every file and directory under the project root, no
+    depth limit, as "path mtime_ns size" rows. .arena/ and .git/ are skipped
+    only at the project root itself; a deeper one belongs to someone else and
+    is watched like any other path. Directory entries come from dirnames (plain
+    dirs and symlinks to dirs alike) and are recorded with lstat, like every
+    file, without ever following symlinks. Catches gitignored files, re-modified
+    dirty files, deep paths, nested work trees and new directory symlinks."""
+    rows = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        if dirpath == root:
+            dirnames[:] = sorted(d for d in dirnames if d not in (ROOT_DIR, ".git"))
+        else:
+            dirnames[:] = sorted(dirnames)
+        for name in sorted(dirnames) + sorted(filenames):
+            p = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            rows.append("%s mtime=%d size=%d" % (os.path.relpath(p, root),
+                                                 st.st_mtime_ns, st.st_size))
+            if len(rows) >= SNAPSHOT_LIMIT:
+                return rows, True
+    return rows, False
+
+
+def containment_diff(before, after):
+    old, new = set(before), set(after)
+    return [x for x in after if x not in old] + \
+           [x + " (was there before, now gone)" for x in before if x not in new]
+
+
+def check_containment(root, run_dir, before, label, found):
+    after, truncated = snapshot(root)
+    diffs = containment_diff(before, after)
+    if not diffs and not truncated:
+        return
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with open(os.path.join(run_dir, "containment.log"), "a", encoding="utf-8") as fh:
+        if diffs:
+            fh.write("%s %s: %d difference(s) outside %s\n" % (stamp, label, len(diffs), ROOT_DIR))
+            for d in diffs:
+                fh.write("  %s\n" % d)
+        if truncated:
+            fh.write("%s %s: containment check partial (listing truncated)\n" % (stamp, label))
+    found.extend(diffs)
+    if truncated:
+        found.append("containment check partial (listing truncated)")
+    if diffs:
+        print("WARNING containment: %d file difference(s) outside %s after %s "
+              "(see containment.log); nothing was reverted" % (len(diffs), ROOT_DIR, label),
+              flush=True)
+    if truncated:
+        print("WARNING containment: containment check partial (listing truncated after %s)"
+              % label, flush=True)
+
+
+# ---------------------------------------------------------------- phases
+
+def phase_jobs(root, phase):
+    out = bracket_ok(root, "prompts", phase, "--json")
+    jobs = json.loads(out)["jobs"]
+    return [j for j in jobs if not j["done"]]
+
+
+def qualifier(root, run_dir, meta):
+    """After spawn: ask jev whether a solution is not an answer at all."""
+    if not jev_ready(meta):
+        return
+    state = load_state(run_dir)
+    with open(os.path.join(run_dir, "task.md"), encoding="utf-8") as fh:
+        task = fh.read()
+    for aid in sorted(state["agents"]):
+        sol = state["agents"][aid]["solution"]
+        if not (os.path.isfile(sol) and os.path.getsize(sol) > 0):
+            continue
+        with open(sol, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+        prob = jev_noul(task[:3000] + body[:8000], QUALIFIER_QUESTION, run_dir=run_dir)
+        if prob is None or prob < 0.85:
+            continue
+        r = bracket(root, "disqualify", aid, "--reason", "qualifier")
+        if r.returncode == 0:
+            print("disqualified %s: qualifier (%.2f)" % (aid, prob), flush=True)
+        else:
+            print("qualifier wanted %s out but bracket.py refused: %s"
+                  % (aid, (r.stderr or r.stdout).strip().splitlines()[-1]), flush=True)
+
+
+def quarantine(run_dir, paths):
+    """Move each unusable verdict file to <run>/rejected/<name>.<n>.
+    Returns {original path: quarantine path} for the files that existed."""
+    dst_dir = os.path.join(run_dir, "rejected")
+    moved = {}
+    for p in paths:
+        if not os.path.isfile(p):
+            continue
+        os.makedirs(dst_dir, exist_ok=True)
+        base = os.path.basename(p)
+        n = 1
+        while os.path.exists(os.path.join(dst_dir, "%s.%d" % (base, n))):
+            n += 1
+        dst = os.path.join(dst_dir, "%s.%d" % (base, n))
+        shutil.move(p, dst)
+        moved[p] = dst
+    return moved
+
+
+def run_phase(root, phase, meta, stats, found, engine_override=None, writers=None):
+    run_dir = find_run(root)
+    jobs = phase_jobs(root, phase)
+    if not jobs:
+        return []
+    if engine_override:
+        for j in jobs:
+            if j["id"] in engine_override:
+                j["engine"] = engine_override[j["id"]]
+    print("%s: %d job(s) to run" % (phase, len(jobs)), flush=True)
+    before, _ = snapshot(root)
+    try:
+        no_output = execute(root, run_dir, jobs, meta, stats, writers=writers)
+        if phase == "spawn":
+            qualifier(root, run_dir, meta)
+    finally:
+        check_containment(root, run_dir, before, phase, found)
+        if writers is not None:
+            save_writers(run_dir, writers)         # resume must keep the writers
+    return no_output
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_engines(args):
+    roster = load_roster()
+    engines = usable_engines(roster, args.data)
+    names = list(engines)
+    if args.json:
+        print(json.dumps({"data": args.data, "engines": names}, indent=1))
+    elif names:
+        print("usable engines for %s: %s" % (args.data, ", ".join(names)))
+    else:
+        print("no engine usable for %s" % args.data)
+        return 1
+    return 0
+
+
+def cmd_start(args):
+    if child_guard():
+        return 3
+    if args.quick and args.agents is not None:
+        raise ArenaRunError("pass --agents or --quick, not both")
+    root = os.getcwd()
+    roster = load_roster()
+    engines = usable_engines(roster, args.data)
+    if args.engines:
+        picked = [p.strip() for p in args.engines.split(",") if p.strip()]
+        comp = [n for n in picked if n in engines and "competitor" in engines[n]["roles"]]
+        lost = [n for n in picked if n not in comp]
+        if lost:
+            raise ArenaRunError("not usable for data class '%s': %s"
+                                % (args.data, ", ".join(lost)))
+    else:
+        comp = usable_for_role(engines, "competitor")
+    if not comp:
+        raise ArenaRunError("no engine is usable for the data class '%s'. "
+                            "Check arena_run.py engines --data %s" % (args.data, args.data))
+    # the judge pool is the roster's judges list restricted to usable engines
+    # with the judge role; without a judges list, any usable judge will do
+    judges = [n for n in roster["judges"] if n in engines and "judge" in engines[n]["roles"]]
+    if not judges:
+        judges = usable_for_role(engines, "judge")
+    if not judges:
+        raise ArenaRunError("no usable engine has the judge role; give one the 'judge' "
+                            "role in the roster, or check arena_run.py engines --data %s"
+                            % args.data)
+    final = None
+    dropped = None
+    if roster.get("final") in engines and "final" in engines[roster["final"]]["roles"]:
+        final = roster["final"]
+        if final not in judges:
+            if "judge" in engines[final]["roles"]:
+                judges.append(final)     # bracket.py takes the final only from the judge pool
+            else:
+                dropped = final          # it cannot join the round pool without the judge role
+                final = None
+    if not final:
+        with_final = [n for n in judges if "final" in engines[n]["roles"]]
+        if with_final:
+            final = with_final[0]
+            if dropped:
+                print("warning: final engine %s has no judge role, so it cannot be appended "
+                      "to the judge pool bracket.py deals round judges from; the last check "
+                      "will run on %s instead" % (dropped, final), flush=True)
+        else:
+            final = judges[0]
+            print("warning: no usable engine has the final role; the last check will run on "
+                  "%s, a judge engine" % final, flush=True)
+    init = ["init", "--task-file", args.task_file, "--engines", ",".join(comp),
+            "--judge-engines", ",".join(judges), "--final-engine", final]
+    fams = {}
+    for n in sorted(set(comp) | set(judges) | {final}):
+        if engines[n]["family"] != n:
+            fams[n] = engines[n]["family"]
+    if fams:
+        init += ["--families", ",".join("%s=%s" % (k, fams[k]) for k in sorted(fams))]
+    if args.baseline_file:
+        init += ["--baseline-file", args.baseline_file]
+    if args.quick:
+        init += ["--quick"]
+    elif args.agents is not None:
+        init += ["--agents", args.agents]
+    if args.seed is not None:
+        init += ["--seed", args.seed]
+    print(bracket_ok(root, *init), end="")
+    run_dir = find_run(root)
+    # write the meta before any job runs, reusing the engines resolved above
+    # (one ai-spend call, not two): auto and run fail closed without this file
+    meta = {"data": args.data, "no_jev": bool(args.no_jev),
+            "max_parallel": max(1, int(args.max_parallel or roster["max_parallel"]
+                                       or DEFAULT_MAX_PARALLEL)),
+            "engines": engines}
+    save_meta(run_dir, meta)
+    meta["roster"] = roster
+    return auto_loop(root, meta)
+
+
+def child_guard():
+    """True, with the refusal printed, when this process is itself an arena job."""
+    if os.environ.get("AUXLY_ARENA_CHILD") == "1":
+        print("auxly-arena: refusing to start an arena inside an arena job", file=sys.stderr)
+        return True
+    return False
+
+
+def cmd_auto(args):
+    if child_guard():
+        return 3
+    root = os.getcwd()
+    run_dir = find_run(root)
+    meta = load_meta(run_dir, no_jev=args.no_jev, max_parallel=args.max_parallel)
+    save_meta(run_dir, meta)
+    return auto_loop(root, meta)
+
+
+def auto_loop(root, meta):
+    run_dir = find_run(root)
+    stats = {"ran": 0, "failed": 0, "skipped": 0, "conflicts": 0, "per_engine": {}}
+    found = []
+    no_output = []
+    writers = load_writers(run_dir)   # output path -> engine that wrote it
+    repairs = {}                      # verdict path -> repair rounds done on it
+    for _ in range(500):
+        js = json.loads(bracket_ok(root, "next", "--json"))
+        step = js["step"]
+        if step == "run":
+            no_output += run_phase(root, js["phase"], meta, stats, found, writers=writers)
+        elif step == "collect":
+            r = bracket(root, "collect", "--json")
+            if r.returncode not in (0, 1):
+                raise ArenaRunError("bracket.py collect failed:\n%s%s" % (r.stdout, r.stderr))
+            try:
+                res = json.loads(r.stdout or "{}")
+            except ValueError:
+                res = {}
+            if res.get("ok"):
+                print("collect: %d verdict(s) recorded" % res.get("recorded", 0), flush=True)
+                continue
+            invalid = [p for p in (res.get("invalid") or []) if isinstance(p, str)]
+            run_dir = find_run(root)
+            if not invalid:
+                raise ArenaRunError(
+                    "bracket.py collect could not record %d verdict(s) and named none as "
+                    "invalid; inspect %s and the judge logs under %s before re-running"
+                    % (res.get("recorded", 0), os.path.join(run_dir, "arena.json"),
+                       os.path.join(run_dir, "logs")))
+            rejected = quarantine(run_dir, invalid)
+            for p in invalid:
+                repairs[p] = repairs.get(p, 0) + 1
+                if repairs[p] > REPAIR_ROUNDS:
+                    raise ArenaRunError(
+                        "verdict %s was rejected %d times and quarantined as %s; stopping "
+                        "rather than deciding the match itself" % (p, REPAIR_ROUNDS,
+                                                                  rejected.get(p, "(moved)")))
+            js2 = json.loads(bracket_ok(root, "next", "--json"))
+            if js2["step"] != "run":
+                raise ArenaRunError(
+                    "after quarantining %d rejected verdict(s) in %s the next step is '%s', "
+                    "not a phase to re-run" % (len(invalid), os.path.join(run_dir, "rejected"),
+                                               js2["step"]))
+            jobs = phase_jobs(root, js2["phase"])
+            state = load_state(run_dir)
+            sides = match_sides(state)
+            fams = family_map(state, meta.get("roster"))
+            judges = (meta.get("roster") or {}).get("judges") or []
+            override = {}
+            for p in invalid:
+                job = next((j for j in jobs if p in j["outputs"]), None)
+                if job is None:
+                    continue
+                _, pool = role_pool(job, meta["engines"], judges)
+                writer = writers.get(p) or job.get("engine")
+                writer_fam = family_of(fams, writer)
+                used = conflict_families(job, state, sides, writers, fams)
+                pick = [n for n in pool if family_of(fams, n) != writer_fam
+                        and family_of(fams, n) not in used]
+                if not pick:
+                    pick = [n for n in pool if family_of(fams, n) != writer_fam] or pool
+                    if pick:
+                        print("  conflict: %s re-runs on %s, whose family a competitor "
+                              "also runs (nothing clean left)" % (job["id"], pick[0]),
+                              flush=True)
+                if pick:
+                    override[job["id"]] = pick[0]
+            if override:
+                print("re-judging %s on %s (previous verdict(s) rejected)"
+                      % (", ".join(sorted(override)),
+                         ", ".join(sorted({override[k] for k in override}))), flush=True)
+            no_output += run_phase(root, js2["phase"], meta, stats, found,
+                                   engine_override=override, writers=writers)
+        elif step == "advance":
+            rnd = js["round"]
+            print(bracket_ok(root, "advance"), end="")
+            state = load_state(run_dir)
+            after = json.loads(bracket_ok(root, "next", "--json"))
+            print("Round %s done: %d of %d left." % (rnd, after["alive"], state["agents_n"]),
+                  flush=True)
+        else:
+            print(bracket_ok(root, "winner"), end="")
+            state = load_state(run_dir)
+            champ = state["agents"].get(state["champion"] or "", {})
+            print(json.dumps({"done": True, "winner": state["champion"],
+                              "engine": champ.get("engine"), "jobs": stats["ran"],
+                              "failures": stats["failed"], "skipped": stats["skipped"],
+                              "conflicts": stats["conflicts"],
+                              "per_engine": stats["per_engine"], "containment": found,
+                              "no_output": no_output}))
+            return 0
+    raise ArenaRunError("auto did not converge after 500 steps")
+
+
+def cmd_run(args):
+    if child_guard():
+        return 3
+    root = os.getcwd()
+    run_dir = find_run(root)
+    meta = load_meta(run_dir)
+    stats = {"ran": 0, "failed": 0, "skipped": 0, "conflicts": 0, "per_engine": {}}
+    found = []
+    writers = load_writers(run_dir)
+    no_output = run_phase(root, args.phase, meta, stats, found, writers=writers)
+    print("%s: %d job(s) run, %d attempt(s) failed, %d ended NO OUTPUT, %d conflict(s)"
+          % (args.phase, stats["ran"] - stats["failed"], stats["failed"], len(no_output),
+             stats["conflicts"]))
+    return 0
+
+
+def cmd_size(args):
+    if child_guard():
+        return 3
+    # only a public-data task may reach jev; anything else answers 8 outright
+    if args.data != "public" or args.no_jev:
+        print("8")
+        return 0
+    options = {
+        "retry": "too small or too fussy for a tournament, just retry the answer normally",
+        "8": "an 8-agent arena, the everyday size",
+        "16": "a 16-agent arena, for a task that really matters",
+    }
+    key, conf = jev_choice(args.task, "How many competitors should this task get "
+                                       "in a single-elimination arena?", options)
+    print(key if key in options and conf >= 0.6 else "8")
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="arena_run.py",
+                                description="Run auxly-arena jobs on external AI CLIs.")
+    sub = p.add_subparsers(dest="cmd")
+    sub.required = True
+
+    s = sub.add_parser("engines", help="usable engines after PATH, quota and data filtering")
+    s.add_argument("--data", choices=DATA_CLASSES, default="public")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_engines)
+
+    s = sub.add_parser("start", help="init a run and drive it to done")
+    s.add_argument("--task-file", required=True)
+    s.add_argument("--baseline-file")
+    s.add_argument("--agents", type=int)
+    s.add_argument("--quick", action="store_true")
+    s.add_argument("--seed", type=int)
+    s.add_argument("--data", choices=DATA_CLASSES, default="public")
+    s.add_argument("--engines", help="comma-separated competitor engines (default: all usable)")
+    s.add_argument("--no-jev", action="store_true", help="skip every jev decision")
+    s.add_argument("--max-parallel", type=int, help="global concurrency cap (default 4)")
+    s.set_defaults(func=cmd_start)
+
+    s = sub.add_parser("auto", help="resume an interrupted run and drive it to done")
+    s.add_argument("--no-jev", action="store_true")
+    s.add_argument("--max-parallel", type=int)
+    s.set_defaults(func=cmd_auto)
+
+    s = sub.add_parser("run", help="run only the missing jobs of one phase")
+    s.add_argument("phase", choices=PHASES)
+    s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("size", help="print retry, 8 or 16 for a task")
+    s.add_argument("task")
+    s.add_argument("--data", choices=DATA_CLASSES, default="public",
+                   help="data class of the task (default public)")
+    s.add_argument("--no-jev", action="store_true", help="skip jev and print 8")
+    s.set_defaults(func=cmd_size)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except ArenaRunError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

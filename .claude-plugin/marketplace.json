@@ -5,15 +5,15 @@
     "url": "https://github.com/Tzamun-Arabia-IT-Co/auxly-skills"
   },
   "metadata": {
-    "description": "Auxly skills: a bias-resistant multi-model planning council (→ vetted plan + branded static HTML), a native-todo plan executor, and the Auxly Memory skills for the local-first unified memory vault.",
-    "version": "2.5.0"
+    "description": "Auxly skills: a bias-resistant multi-model planning council (→ vetted plan + branded static HTML), an AI-engine arena (models compete, a different model family judges, one answer survives), a native-todo plan executor, and the Auxly Memory skills for the local-first unified memory vault.",
+    "version": "2.6.0"
   },
   "plugins": [
     {
       "name": "auxly",
       "source": "./plugins/auxly",
-      "description": "Auxly Council (multi-model bias-resistant planning → final-plan.md + a self-contained branded plan.html you review in the browser) + Auxly Execute (Claude works the plan via its native todo list) + Auxly Memory skills (sync, status, max, recall, …) for the local-first unified memory vault via the auxly-memory MCP server.",
-      "version": "2.5.0",
+      "description": "Auxly Council (multi-model bias-resistant planning → final-plan.md + a self-contained branded plan.html you review in the browser) + Auxly Arena (AI engines compete on one task in a single-elimination tournament; a different model family judges every match; one surviving answer) + Auxly Execute (Claude works the plan via its native todo list) + Auxly Memory skills (sync, status, max, recall, …) for the local-first unified memory vault via the auxly-memory MCP server.",
+      "version": "2.6.0",
       "author": { "name": "Auxly" },
       "keywords": ["planning", "council", "multi-agent", "execution", "memory", "auxly"]
     }

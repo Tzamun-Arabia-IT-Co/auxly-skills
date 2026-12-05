@@ -1,0 +1,1493 @@
+"""Tests for skills/auxly-arena/arena_run.py. Standard library only, no network.
+
+Every test drives the real CLI (arena_run.py start / auto / engines / size) in a
+temp project directory, with three fake engine CLIs (tests/fake_engine.py) as
+the roster. PATH is stripped in the runner's env so `jev` and `ai-spend` are
+always absent and the jev paths are the documented fallbacks.
+
+    python3 -m pytest -q tests
+"""
+import collections
+import contextlib
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKILL = os.path.dirname(HERE)
+ARENA_RUN = os.path.join(SKILL, "arena_run.py")
+BRACKET = os.path.join(SKILL, "bracket.py")
+FAKE = os.path.join(HERE, "fake_engine.py")
+sys.path.insert(0, SKILL)
+
+import arena_run  # noqa: E402
+
+TASK = "Write a haiku about salt. It must mention the sea."
+BASELINE = "Salty water."
+
+
+def fake_cmd(name, extra=()):
+    return [sys.executable, FAKE, "--name", name] + list(extra) + ["{prompt}"]
+
+
+def make_roster(path, names=("e1", "e2", "e3"), judges=None, final=None,
+                data=("public", "customer", "region"), sleep_name=None, timeout=None):
+    engines = {}
+    for name in names:
+        extra = ("--sleep", "30") if name == sleep_name else ()
+        eng = {"cmd": fake_cmd(name, extra), "max_parallel": 2, "timeout_min": 20,
+               "data": list(data), "roles": ["competitor", "judge", "final"]}
+        if timeout is not None and name == sleep_name:
+            eng["timeout_min"] = timeout
+        engines[name] = eng
+    doc = {"engines": engines, "judges": list(judges or names),
+           "final": final or (judges or names)[0], "max_parallel": 4}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1)
+    return path
+
+
+def load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class ContainmentDiff(unittest.TestCase):
+    def test_50k_snapshots_diff_fast_and_exactly(self):
+        before = ["p%05d mtime=1 size=1" % i for i in range(50000)]
+        after = list(before)
+        after[0] = "p00000 mtime=2 size=2"
+        after.append("new.txt mtime=3 size=3")
+        t0 = time.perf_counter()
+        diffs = arena_run.containment_diff(before, after)
+        self.assertLess(time.perf_counter() - t0, 1.0,
+                        "50k-entry snapshots must diff via sets, not list membership")
+        self.assertEqual(diffs, ["p00000 mtime=2 size=2", "new.txt mtime=3 size=3",
+                                 "p00000 mtime=1 size=1 (was there before, now gone)"])
+
+
+class Resolves(unittest.TestCase):
+    def test_absolute_binary_needs_the_exec_bit(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "tool")
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            eng = arena_run.norm_engine("t", {"cmd": [exe]})
+            os.chmod(exe, 0o644)
+            self.assertFalse(arena_run.usable(eng, "public"),
+                             "a non-executable engine file is not usable")
+            os.chmod(exe, 0o755)
+            self.assertTrue(arena_run.usable(eng, "public"))
+
+
+class TempProject(unittest.TestCase):
+    """A temp project root with .arena/, a roster of fake engines, a task."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-run-test-")
+        self.proj = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(self.proj, ".arena"))
+        self.roster = make_roster(os.path.join(self.tmp, "engines.json"))
+        self.task = os.path.join(self.proj, ".arena", "task.md")
+        self.baseline = os.path.join(self.proj, ".arena", "baseline.md")
+        with open(self.task, "w", encoding="utf-8") as fh:
+            fh.write(TASK)
+        with open(self.baseline, "w", encoding="utf-8") as fh:
+            fh.write(BASELINE)
+        self.nopath = os.path.join(self.tmp, "bin")   # empty PATH: no jev, no ai-spend
+        os.makedirs(self.nopath, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def env(self, **extra):
+        e = dict(os.environ, PATH=self.nopath, AUXLY_ARENA_ENGINES=self.roster)
+        e.update(extra)
+        return e
+
+    def arena(self, *args, cwd=None, timeout=600, **env_extra):
+        return subprocess.run([sys.executable, ARENA_RUN] + [str(a) for a in args],
+                              capture_output=True, text=True, timeout=timeout,
+                              cwd=cwd or self.proj, env=self.env(**env_extra))
+
+    def bracket(self, *args):
+        return subprocess.run([sys.executable, BRACKET] + [str(a) for a in args],
+                              capture_output=True, text=True, cwd=self.proj)
+
+    def run_dir(self):
+        with open(os.path.join(self.proj, ".arena", "LATEST"), encoding="utf-8") as fh:
+            return fh.read().strip()
+
+    def state(self):
+        return load_json(os.path.join(self.run_dir(), "arena.json"))
+
+    def summary(self, out):
+        line = out.strip().splitlines()[-1]
+        self.assertIn("done", line, "the last line should be the JSON summary")
+        return json.loads(line)
+
+    def wait_for(self, path, timeout=30):
+        """True when the path shows up before the timeout."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.exists(path):
+                return True
+            time.sleep(0.02)
+        return False
+
+
+class FullRuns(TempProject):
+    def test_8_agents_3_engines_reaches_done_with_clean_judges(self):
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 8, "--seed", 7, "--data", "public")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertTrue(state["champion"])
+        rep = json.loads(self.bracket("winner", "--json").stdout)
+        self.assertIn(rep["engine"], ("e1", "e2", "e3"))
+        # every match was judged by an engine used by NEITHER competitor
+        matches = [m for rd in state["rounds"] for m in rd["matches"]]
+        self.assertEqual(len(matches), 7)
+        for m in matches:
+            used = {state["agents"][m["a"]]["engine"], state["agents"][m["b"]]["engine"]}
+            self.assertNotIn(m["judge_engine"], used, m["id"])
+            self.assertFalse(m["judge_conflict"], m["id"])
+        # and the logs agree: one log per judge job, its engine kept clean
+        logs = os.path.join(self.run_dir(), "logs")
+        judge_logs = collections.defaultdict(set)
+        for f in os.listdir(logs):
+            m = re.match(r"^(r\d+-m\d+)\.judge\.(e\d)\.1\.log$", f)
+            if m:
+                judge_logs[m.group(1)].add(m.group(2))
+        self.assertEqual(set(judge_logs), {m["id"] for m in matches})
+        for m in matches:
+            used = {state["agents"][m["a"]]["engine"], state["agents"][m["b"]]["engine"]}
+            self.assertEqual(judge_logs[m["id"]] & used, set())
+        # no engine name ever reached a brief (absolute paths mention the tmp
+        # dir, whose random name can contain anything, so strip it first)
+        for brief in glob.glob(os.path.join(self.run_dir(), "prompts", "**", "*.md"),
+                               recursive=True):
+            with open(brief, encoding="utf-8") as fh:
+                body = fh.read().replace(self.tmp, "")
+            for eng in ("e1", "e2", "e3"):
+                self.assertNotIn(eng, body, brief)
+        # jev absent: the qualifier never fired
+        self.assertEqual(state["disqualified"], [])
+        # no containment warning, honest summary
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "containment.log")))
+        s = self.summary(r.stdout)
+        self.assertTrue(s["done"])
+        self.assertEqual(s["winner"], state["champion"])
+        self.assertEqual(s["engine"], state["agents"][state["champion"]]["engine"])
+        self.assertEqual(s["jobs"], 44)               # 8 spawn + 7 matches * 5 + final
+        self.assertEqual(s["failures"], 0)
+        self.assertEqual(s["conflicts"], 0, "clean judges never create a conflict")
+        self.assertEqual(s["containment"], [])
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "conflicts.log")))
+        self.assertEqual(sorted(s["per_engine"]), ["e1", "e2", "e3"])
+
+    def test_two_engines_still_complete_with_conflicts(self):
+        make_roster(self.roster, names=("e1", "e2"), judges=("e1", "e2"), final="e1")
+        r = self.arena("start", "--task-file", self.task, "--engines", "e1,e2",
+                       "--agents", 8, "--seed", 3)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertTrue(state["champion"])
+        conflicts = sum(1 for rd in state["rounds"] for m in rd["matches"] if m["judge_conflict"])
+        self.assertGreater(conflicts, 0, "a 2-engine run must flag some conflicted judges")
+
+    def test_interrupted_run_resumes_with_auto(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       "--max-parallel", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # start over from the same state: auto finds nothing to do and reports done
+        r2 = self.arena("auto")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("CHAMPION", r2.stdout)
+        self.assertTrue(self.summary(r2.stdout)["done"])
+
+
+class FailurePolicy(TempProject):
+    def logs(self):
+        return sorted(os.listdir(os.path.join(self.run_dir(), "logs")))
+
+    def test_fail_first_retries_on_the_same_engine(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_FAIL_FIRST="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertGreaterEqual(s["failures"], 7, "every job failed once")
+        self.assertTrue(any(f.endswith(".2.log") for f in self.logs()),
+                        "the retries are logged as attempt 2")
+        state = self.state()
+        self.assertTrue(state["champion"])
+        with open(state["agents"][state["champion"]]["solution"], encoding="utf-8") as fh:
+            self.assertNotIn("NO OUTPUT", fh.read())
+
+    def test_shared_counters_add_up(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 8, "--seed", 5,
+                       FAKE_FAIL_FIRST="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertEqual(s["jobs"], sum(v["ran"] for v in s["per_engine"].values()),
+                         "per-engine counters must add up to the total ran")
+        self.assertEqual(s["failures"], sum(v["failed"] for v in s["per_engine"].values()),
+                         "per-engine counters must add up to the total failed")
+        self.assertEqual((s["jobs"], s["failures"]), (86, 43),
+                         "43 jobs (no baseline, so no final check), each failing exactly once")
+
+    def test_dead_engine_falls_back_to_a_different_engine(self):
+        make_roster(self.roster, sleep_name=None)
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["cmd"] = fake_cmd("e1")   # FAKE_FAIL_ENGINE makes e1 always fail
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_FAIL_ENGINE="e1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertEqual(s["per_engine"]["e1"]["ran"], s["per_engine"]["e1"]["failed"],
+                         "e1 never succeeds")
+        self.assertGreater(s["per_engine"]["e1"]["ran"], 0, "e1 was still tried first")
+        self.assertTrue(any(f.endswith(".3.log") for f in self.logs()),
+                        "the third attempt ran on another engine")
+        self.assertTrue(self.state()["champion"])
+
+    def test_timeout_kills_the_process_group_and_falls_back(self):
+        make_roster(self.roster, names=("e1", "e2"), judges=("e1", "e2"), final="e1",
+                    sleep_name="e1", timeout=0.02)
+        started = time.time()
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        elapsed = time.time() - started
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(elapsed, 120, "a killed 30 s sleeper must not delay the run")
+        stuck = [f for f in self.logs() if f.endswith(".e1.1.log")
+                 and os.path.getsize(os.path.join(self.run_dir(), "logs", f)) == 0]
+        self.assertTrue(stuck, "the timed-out attempt left an empty log (killed mid-sleep)")
+        self.assertTrue(self.state()["champion"], "the run still finished on the other engine")
+
+    def test_containment_violation_is_detected_and_reported(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_ESCAPE="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = os.path.join(self.run_dir(), "containment.log")
+        self.assertTrue(os.path.isfile(log))
+        with open(log, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("difference", body)
+        self.assertIn("escaped-", body)
+        self.assertTrue(glob.glob(os.path.join(self.proj, "escaped-*.txt")),
+                        "the escaped files are where fake_engine put them")
+        self.assertIn("containment", r.stdout, "the run printed a warning line")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+        # and nothing was reverted: the violations are still on disk
+
+    def test_containment_logged_even_when_the_phase_fails(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_FAIL_LATE="1", FAKE_ESCAPE="1")
+        self.assertEqual(r.returncode, 2, "the judge job failing everywhere stops the run")
+        self.assertIn("judge job", r.stderr)
+        log = os.path.join(self.run_dir(), "containment.log")
+        self.assertTrue(os.path.isfile(log), "a failing phase still gets its containment check")
+        with open(log, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn(" judge:", body, "the failing judge phase's own check ran")
+        self.assertIn("escaped-", body)
+
+    def test_binary_that_vanishes_mid_run_falls_back(self):
+        van = os.path.join(self.tmp, "vanish.py")
+        with open(van, "w", encoding="utf-8") as fh:
+            # absolute interpreter: the runner's stripped PATH has nothing on it
+            fh.write("#!%s\nimport os, sys\nos.unlink(__file__)\nsys.exit(1)\n" % sys.executable)
+        os.chmod(van, 0o755)
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["cmd"] = [van]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertGreater(s["per_engine"]["e1"]["ran"], 0, "e1 was still tried first")
+        self.assertEqual(s["per_engine"]["e1"]["ran"], s["per_engine"]["e1"]["failed"],
+                         "the vanished engine never succeeds")
+        self.assertTrue(self.state()["champion"], "the run fell back and finished")
+        self.assertNotIn("Traceback", r.stderr)
+
+
+def nested_jev_choice(conf=0.74, key="16"):
+    return json.dumps({"model": "jev-1.14.0",
+                       "answers": {"q": {"type": "choice", "choice": key, "confidence": conf,
+                                         "probabilities": {"retry": 0.06, "8": 0.2, key: 0.74}}},
+                       "usage": {"input_tokens": 384, "output_tokens": 40}})
+
+
+class Sizing(TempProject):
+    """size must not send a non-public task to jev (a fake jev logs its calls).
+    The fake jev answers in jev's REAL nested format."""
+
+    def setUp(self):
+        super().setUp()
+        self.jevbin = os.path.join(self.tmp, "jevbin")
+        os.makedirs(self.jevbin, exist_ok=True)
+        self.marker = os.path.join(self.tmp, "jev-calls.log")
+        jev = os.path.join(self.jevbin, "jev")
+        with open(jev, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     "printf '%%s\\n' \"$*\" >> \"$FAKE_JEV_LOG\"\n"
+                     "echo '%s'\n" % nested_jev_choice().replace("'", "'\\''"))
+        os.chmod(jev, 0o755)
+
+    def run_size(self, *args):
+        e = self.env(FAKE_JEV_LOG=self.marker)
+        e["PATH"] = self.jevbin + os.pathsep + self.nopath
+        return subprocess.run([sys.executable, ARENA_RUN, "size"] + [str(a) for a in args],
+                              capture_output=True, text=True, cwd=self.proj, env=e, timeout=60)
+
+    def test_customer_data_never_reaches_jev(self):
+        r = self.run_size("--data", "customer", "Summarise this ERP contract data")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "8")
+        self.assertFalse(os.path.exists(self.marker), "jev must not run for customer data")
+
+    def test_region_data_never_reaches_jev(self):
+        r = self.run_size("--data", "region", "Keep this in-region")
+        self.assertEqual(r.stdout.strip(), "8")
+        self.assertFalse(os.path.exists(self.marker), "jev must not run for region data")
+
+    def test_public_data_asks_jev(self):
+        r = self.run_size("--data", "public", "Write a haiku about salt")
+        self.assertEqual(r.stdout.strip(), "16", "the fake jev answers 16 from the nested format")
+        self.assertTrue(os.path.exists(self.marker), "jev ran for public data")
+
+    def test_low_confidence_falls_back_to_8(self):
+        jev = os.path.join(self.jevbin, "jev")
+        with open(jev, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     "echo '%s'\n" % nested_jev_choice(conf=0.4).replace("'", "'\\''"))
+        os.chmod(jev, 0o755)
+        r = self.run_size("--data", "public", "Write a haiku about salt")
+        self.assertEqual(r.stdout.strip(), "8", "nested confidence below 0.6 still falls back to 8")
+
+    def test_no_jev_skips_jev_even_for_public_data(self):
+        r = self.run_size("--data", "public", "--no-jev", "Write a haiku about salt")
+        self.assertEqual(r.stdout.strip(), "8")
+        self.assertFalse(os.path.exists(self.marker), "--no-jev must not call jev")
+
+
+class VerdictRepair(TempProject):
+    def test_unusable_verdict_is_quarantined_and_rejudged(self):
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 2, "--seed", 1, FAKE_BAD_VERDICT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        run_dir = self.run_dir()
+        rejected = os.listdir(os.path.join(run_dir, "rejected"))
+        self.assertTrue(any(n.endswith(".verdict.json.1") for n in rejected),
+                        "the unusable verdict was moved to rejected/: %s" % rejected)
+        logs = os.path.join(run_dir, "logs")
+        judge_engines = {f.split(".")[2] for f in os.listdir(logs)
+                         if f.startswith("r1-m01.judge.")}
+        self.assertGreaterEqual(len(judge_engines), 2,
+                                "the repair ran on a different judge engine than the rejected one")
+        s = self.summary(r.stdout)
+        self.assertTrue(s["done"])
+        self.assertTrue(self.state()["champion"])
+
+    def test_repair_never_rejudges_on_a_competitors_engine(self):
+        make_roster(self.roster, names=("e1", "e2", "e3", "e4"),
+                    judges=("e1", "e2", "e3", "e4"), final="e1")
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_BAD_VERDICT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        m = state["rounds"][0]["matches"][0]
+        comp = {state["agents"][m["a"]]["engine"], state["agents"][m["b"]]["engine"]}
+        self.assertEqual(len(comp), 2)
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        jeng = {f.split(".")[2] for f in logs if f.startswith("r1-m01.judge.")}
+        self.assertEqual(len(jeng), 2, "the verdict was re-judged on a second engine")
+        self.assertFalse(jeng & comp, "both judge engines stayed out of the competitors' engines")
+        self.assertNotIn("nothing clean left", r.stdout,
+                         "a clean replacement existed, so no conflict was logged")
+
+
+class ExitStatus(TempProject):
+    def test_outputs_written_then_exit_1_is_not_a_success(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_FAIL_LATE="1")
+        self.assertEqual(r.returncode, 2, "the judge job failing everywhere stops the run")
+        self.assertIn("judge job", r.stderr)
+        state = self.state()
+        self.assertIsNone(state["champion"])
+        for v in state["agents"].values():
+            with open(v["solution"], encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "NO OUTPUT\n",
+                                 "the partial file was overwritten with NO OUTPUT")
+        for p in glob.glob(os.path.join(self.run_dir(), "r1", "*.attack.md")):
+            with open(p, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "NO OUTPUT\n")
+
+    def test_timed_out_partial_output_is_not_a_success(self):
+        make_roster(self.roster, names=("e1", "e2"), judges=("e1", "e2"), final="e1")
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["timeout_min"] = 0.02
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_HANG_ENGINE="e1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertGreater(s["failures"], 0, "the timed-out attempts were counted as failures")
+        partial = []
+        for p in (glob.glob(os.path.join(self.run_dir(), "r*", "*.md"))
+                  + glob.glob(os.path.join(self.run_dir(), "r*", "*.json"))):
+            with open(p, encoding="utf-8") as fh:
+                if "PARTIAL ATTEMPT" in fh.read():
+                    partial.append(p)
+        self.assertEqual(partial, [], "a timed-out attempt's partial file was kept as success")
+
+
+class JudgePlacement(unittest.TestCase):
+    def test_judge_fallback_skips_competitor_engines(self):
+        engines = {n: arena_run.norm_engine(n, {"cmd": fake_cmd(n)})
+                   for n in ("e1", "e2", "e3", "e4")}
+        job = {"id": "r1-m01.judge", "role": "judge", "engine": "e3"}
+        plan = arena_run.attempt_plan(job, engines, "public", used={"e1", "e2"})
+        self.assertEqual(plan[:2], ["e3", "e3"])
+        self.assertEqual(plan[2], "e4", "the first fallback must not share an engine with a competitor")
+        self.assertEqual(plan[3], "e1", "a competitor's engine only when nothing clean is left")
+
+    def test_primary_skips_conflicted_engine_when_clean_exists(self):
+        engines = {n: arena_run.norm_engine(n, {"cmd": fake_cmd(n)}) for n in ("e1", "e2", "e3")}
+        judge = {"id": "r1-m01.judge", "role": "judge", "engine": "e1"}
+        plan = arena_run.attempt_plan(judge, engines, "public", used={"e1"})
+        self.assertEqual(plan[:2], ["e2", "e2"],
+                         "a dealt competitor engine is never the primary while e2 is clean")
+        self.assertEqual(plan[2], "e3")
+        self.assertEqual(plan[3], "e1", "the competitor's engine stays as the last resort")
+        final = {"id": "final.judge", "role": "final", "engine": "e1"}
+        plan = arena_run.attempt_plan(final, engines, "public", used={"e1"})
+        self.assertEqual(plan[0], "e2", "the final check never starts on the champion's engine")
+        # nothing clean at all: the primary may be conflicted again
+        plan = arena_run.attempt_plan(judge, engines, "public", used={"e1", "e2", "e3"})
+        self.assertEqual(plan[0], "e1")
+
+
+class Roles(TempProject):
+    def test_engine_without_judge_role_never_judges(self):
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["roles"] = ["competitor"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertTrue(state["champion"])
+        self.assertEqual(state["judge_engines"], ["e2", "e3"],
+                         "the judge pool is roster judges with the judge role")
+        self.assertEqual(state["final_engine"], "e2",
+                         "final falls to the first judge-pool engine with the final role")
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertFalse([f for f in logs if f.startswith("r1-m01.judge.e1.")],
+                         "e1 has no judge role and never ran a judge job")
+
+    def test_start_refuses_when_no_engine_can_judge(self):
+        doc = load_json(self.roster)
+        for eng in doc["engines"].values():
+            eng["roles"] = ["competitor"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("judge role", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".arena", "LATEST")),
+                         "start refuses before it creates a run")
+
+    def test_final_falls_back_to_the_judge_pool_with_a_warning(self):
+        doc = load_json(self.roster)
+        for eng in doc["engines"].values():
+            eng["roles"] = ["competitor", "judge"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["final_engine"], "e1")
+        self.assertIn("warning", r.stdout)
+
+    def test_no_final_role_reaches_done_on_a_judge_engine(self):
+        doc = load_json(self.roster)
+        for eng in doc["engines"].values():
+            eng["roles"] = ["competitor", "judge"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["final_engine"], "e1")
+        self.assertTrue(self.summary(r.stdout)["done"],
+                        "the final job ran on a judge engine and the run finished")
+
+    def test_final_engine_outside_the_judge_pool_joins_it(self):
+        doc = load_json(self.roster)
+        doc["judges"] = ["e1", "e2"]
+        doc["final"] = "e3"
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertEqual(state["final_engine"], "e3")
+        self.assertIn("e3", state["judge_engines"],
+                      "the final engine was appended so bracket.py accepts it")
+
+    def test_final_without_judge_role_falls_back_with_a_warning(self):
+        doc = load_json(self.roster)
+        doc["judges"] = ["e1", "e2"]
+        doc["final"] = "e3"
+        doc["engines"]["e3"]["roles"] = ["final"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["final_engine"], "e1",
+                         "a final-only engine cannot join the round pool, so e1 takes it")
+        self.assertIn("warning", r.stdout)
+
+
+class Containment(TempProject):
+    def test_write_six_directories_deep_is_reported(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_ESCAPE_DEEP="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "containment.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn(os.path.join("a", "b", "c", "d", "e", "f"), body,
+                      "a write 6 directories deep is outside the old depth-4 limit")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+
+    def test_second_write_to_a_modified_file_is_reported_again(self):
+        # the file sits deeper than the old snapshot's depth limit, where the
+        # git-status shortcut and the depth-4 walk both lost track of it
+        dirty = os.path.join(self.proj, "a", "b", "c", "d", "e", "f", "dirty.txt")
+        os.makedirs(os.path.dirname(dirty), exist_ok=True)
+        with open(dirty, "w", encoding="utf-8") as fh:
+            fh.write("v1\n")
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_TOUCH=dirty)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "containment.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertGreaterEqual(body.count("dirty.txt"), 2,
+                                "each new modification of an already-modified file is reported")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+
+
+class Guards(TempProject):
+    def test_recursion_guard(self):
+        r = self.arena("start", "--task-file", self.task, AUXLY_ARENA_CHILD="1")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stderr.strip(),
+                         "auxly-arena: refusing to start an arena inside an arena job")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.proj, ".arena"))),
+                         ["baseline.md", "task.md"])
+
+    def test_recursion_guard_blocks_auto_run_and_size(self):
+        for args in (("auto",), ("run", "spawn"), ("size", "Write a haiku")):
+            r = self.arena(*args, AUXLY_ARENA_CHILD="1")
+            self.assertEqual(r.returncode, 3, args)
+            self.assertEqual(r.stderr.strip(),
+                             "auxly-arena: refusing to start an arena inside an arena job")
+
+    def test_engines_without_a_roster(self):
+        # HOME is overridden so a real ~/.config/auxly-arena/engines.json on this
+        # machine can never leak into the test.
+        e = dict(os.environ, PATH=self.nopath, HOME=self.tmp)
+        e.pop("AUXLY_ARENA_ENGINES", None)
+        r = subprocess.run([sys.executable, ARENA_RUN, "engines"], capture_output=True,
+                           text=True, cwd=self.proj, env=e, timeout=60)
+        self.assertIn(r.returncode, (0, 1))
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn(r.stdout.strip(),
+                      ("no engine usable for public",
+                       "usable engines for public: claude, codex, gemini, agy, opencode, kimi, qwen"))
+
+    def test_roster_under_home_config_is_used(self):
+        cfg = os.path.join(self.tmp, ".config", "auxly-arena")
+        os.makedirs(cfg, exist_ok=True)
+        make_roster(os.path.join(cfg, "engines.json"), names=("h1", "h2"))
+        e = dict(os.environ, PATH=self.nopath, HOME=self.tmp)
+        e.pop("AUXLY_ARENA_ENGINES", None)
+        r = subprocess.run([sys.executable, ARENA_RUN, "engines", "--json"], capture_output=True,
+                           text=True, cwd=self.proj, env=e, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["h1", "h2"],
+                         "the roster in $HOME/.config/auxly-arena is the fallback")
+
+    def test_engines_json_and_start_filters_by_data_class(self):
+        doc = load_json(self.roster)
+        doc["engines"] = {
+            "pub": {"cmd": fake_cmd("pub"), "data": ["public"],
+                    "roles": ["competitor", "judge", "final"]},
+            "cust": {"cmd": fake_cmd("cust"), "data": ["customer"],
+                     "roles": ["competitor", "judge", "final"]},
+        }
+        doc["judges"] = ["pub", "cust"]
+        doc["final"] = "cust"
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("engines", "--data", "customer", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["cust"])
+        r = self.arena("start", "--task-file", self.task, "--data", "customer",
+                       "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertEqual(state["engines"], ["cust"], "only the customer-data engine ran")
+        self.assertTrue(all(v["engine"] == "cust" for v in state["agents"].values()))
+        # an explicitly picked but unusable engine is a clear refusal
+        r = self.arena("start", "--task-file", self.task, "--data", "customer",
+                       "--engines", "pub", "--agents", 2)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("not usable", r.stderr)
+
+    def test_no_usable_engine_for_the_data_class_refuses(self):
+        doc = load_json(self.roster)
+        for eng in doc["engines"].values():
+            eng["data"] = ["public"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--data", "region", "--agents", 2)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no engine is usable for the data class 'region'", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".arena", "LATEST")))
+
+
+class JevFallbacks(TempProject):
+    def test_size_without_jev_prints_8(self):
+        r = self.arena("size", "Write a haiku about salt.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "8")
+
+    def test_run_command_reports_phase_stats(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # a fresh run of the same phase has nothing left to do
+        r2 = self.arena("run", "spawn")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("0 job(s) run", r2.stdout)
+
+
+class RunCommand(TempProject):
+    def test_run_spawn_completes_on_an_incomplete_run(self):
+        # every engine sleeps, so start can be killed mid-spawn with jobs left
+        doc = load_json(self.roster)
+        for name, eng in doc["engines"].items():
+            eng["cmd"] = fake_cmd(name, ("--sleep", "3"))
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       timeout=0.8)
+        self.assertTrue(os.path.isfile(os.path.join(self.proj, ".arena", "LATEST")),
+                        "start got far enough to create the run")
+        # the orphaned sleepers have not finished, so spawn still has both jobs
+        r = self.arena("run", "spawn")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("2 job(s) run", r.stdout)
+
+
+class RunMeta(TempProject):
+    """start owns <run>/arena-run.json; auto and run fail closed without it."""
+
+    def test_start_writes_meta_early_and_resolves_engines_once(self):
+        bin_dir = os.path.join(self.tmp, "aispendbin")
+        os.makedirs(bin_dir, exist_ok=True)
+        marker = os.path.join(self.tmp, "ai-spend-calls.log")
+        spend = os.path.join(bin_dir, "ai-spend")
+        with open(spend, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     "printf '%s\\n' \"$*\" >> \"$FAKE_AISPEND_LOG\"\n"
+                     "echo 'e1 42%'\n")
+        os.chmod(spend, 0o755)
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["quota_match"] = "e1"
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_AISPEND_LOG=marker,
+                       PATH=bin_dir + os.pathsep + self.nopath)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(marker, encoding="utf-8") as fh:
+            calls = fh.read().splitlines()
+        self.assertEqual(len(calls), 1,
+                         "start must reuse the engines it resolved, not call ai-spend again")
+        meta = load_json(os.path.join(self.run_dir(), "arena-run.json"))
+        self.assertEqual(meta["data"], "public")
+        self.assertFalse(meta["no_jev"])
+
+    def test_auto_and_run_refuse_without_meta(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        os.remove(os.path.join(self.run_dir(), "arena-run.json"))
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("arena-run.json", r.stderr)
+        self.assertNotIn("CHAMPION", r.stdout, "auto must not run without the meta")
+        r = self.arena("run", "spawn")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("arena-run.json", r.stderr)
+        with open(os.path.join(self.run_dir(), "arena-run.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{oops")
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2, "unreadable meta is refused, not defaulted")
+        self.assertIn("arena-run.json", r.stderr)
+
+    def test_auto_honours_the_persisted_data_class(self):
+        doc = load_json(self.roster)
+        doc["engines"] = {
+            "pub": {"cmd": fake_cmd("pub"), "data": ["public"],
+                    "roles": ["competitor", "judge", "final"]},
+            "cust": {"cmd": fake_cmd("cust"), "data": ["customer"],
+                     "roles": ["competitor", "judge", "final"]},
+        }
+        doc["judges"] = ["cust"]
+        doc["final"] = "cust"
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--data", "customer",
+                       "--agents", 2, "--seed", 1, FAKE_FAIL_LATE="1")
+        self.assertEqual(r.returncode, 2, "the judge job failing everywhere stops start")
+        self.assertIn("judge job", r.stderr)
+        meta_path = os.path.join(self.run_dir(), "arena-run.json")
+        self.assertEqual(load_json(meta_path)["data"], "customer",
+                         "start persists the data class before running jobs")
+        os.remove(meta_path)
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("arena-run.json", r.stderr)
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump({"data": "customer", "no_jev": True}, fh)
+        r = self.arena("auto", FAKE_FAIL_LATE="1")
+        self.assertEqual(r.returncode, 2, "the fake judge still fails everywhere")
+        self.assertIn("judge job", r.stderr, "auto actually re-ran the judge jobs")
+        jeng = {f.split(".")[2] for f in os.listdir(os.path.join(self.run_dir(), "logs"))
+                if f.startswith("r1-m01.judge.")}
+        self.assertEqual(jeng, {"cust"},
+                         "auto honoured data=customer; the public-only engine never judged")
+
+
+class RosterFailsClosed(TempProject):
+    """An empty list means none, and a wrong type makes the engine unusable."""
+
+    def engines_cmd(self):
+        return self.arena("engines", "--json")
+
+    def test_empty_data_list_means_no_data_classes(self):
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["data"] = []
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.engines_cmd()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["e2", "e3"],
+                         "an empty data list is not the public default")
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["engines"], ["e2", "e3"],
+                         "the engine with no data classes never competes")
+
+    def test_empty_roles_list_means_no_roles(self):
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["roles"] = []
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertEqual(state["engines"], ["e2", "e3"],
+                         "an empty roles list is not the default roles")
+        self.assertEqual(state["judge_engines"], ["e2", "e3"],
+                         "e1 has no judge role and never judges")
+        self.assertNotIn("warning", r.stderr, "[] is a valid value meaning none")
+
+    def test_value_that_is_not_a_list_of_strings_is_rejected(self):
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["data"] = "public"
+        doc["engines"]["e2"]["roles"] = "judge"
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.engines_cmd()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["e3"],
+                         "a string is not a list of strings; the engine is unusable")
+        self.assertEqual(r.stderr.count("warning"), 2, "one warning per bad engine")
+
+    def test_bad_numbers_skip_the_engine_but_roster_loads(self):
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["max_parallel"] = "2"
+        doc["engines"]["e2"]["timeout_min"] = 0
+        doc["max_parallel"] = "lots"      # bad top-level value must not crash either
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.engines_cmd()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["e3"],
+                         "a bad max_parallel or timeout_min makes the engine unusable")
+        self.assertEqual(r.stderr.count("warning"), 2, "one warning per bad engine")
+
+
+class SavedMeta(TempProject):
+    """arena-run.json carries settings and engine NAMES, never commands."""
+
+    def test_meta_persists_names_never_engine_commands(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        path = os.path.join(self.run_dir(), "arena-run.json")
+        meta = load_json(path)
+        self.assertEqual(sorted(meta["engines"]), ["e1", "e2", "e3"],
+                         "arena-run.json carries engine names")
+        with open(path, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertNotIn("cmd", body)
+        self.assertNotIn("fake_engine", body, "no resolved command may reach the project")
+        r2 = self.arena("auto")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(sorted(load_json(path)["engines"]), ["e1", "e2", "e3"],
+                         "auto's save_meta also persists only names")
+
+
+class JudgeConflict(TempProject):
+    def test_judge_completed_on_a_competitors_engine_is_logged_and_counted(self):
+        # e3 judges match 1 cleanly but fails every attempt; the fallback lands
+        # on e1, an engine competitor A fights with: a reported conflict
+        make_roster(self.roster, names=("e1", "e2", "e3"), judges=("e3", "e1"),
+                    final="e1")
+        r = self.arena("start", "--task-file", self.task, "--engines", "e1,e2",
+                       "--agents", 2, "--seed", 1, FAKE_FAIL_ENGINE="e3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs if f.startswith("r1-m01.judge.e3.")],
+                        "the clean judge was tried first")
+        self.assertTrue([f for f in logs if f.startswith("r1-m01.judge.e1.3.")],
+                        "the fallback landed on a competitor's engine")
+        with open(os.path.join(self.run_dir(), "conflicts.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("r1-m01.judge", body)
+        self.assertIn("e1", body)
+        self.assertIn("conflict", r.stdout, "the run printed a warning line")
+        self.assertEqual(self.summary(r.stdout)["conflicts"], 1)
+
+
+class LeastPrivilege(unittest.TestCase):
+    def test_claude_template_gets_file_tools_only(self):
+        cmd = dict(arena_run.DETECT)["claude"]
+        self.assertNotIn("--dangerously-skip-permissions", cmd,
+                         "the generic claude engine must not skip permissions")
+        self.assertEqual(cmd[cmd.index("--tools") + 1].split(","),
+                         ["Read", "Write", "Edit", "Glob", "Grep"],
+                         "an arena job only reads its brief and writes its outputs")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+
+
+class AttackWriterConflict(TempProject):
+    """A judge engine that wrote an attack file (after a fallback) conflicts
+    itself out: the judge moves to a clean engine instead of judging."""
+
+    def test_attack_fallback_to_the_judge_engine_moves_the_judge(self):
+        # roster order e1, e3, e2, e4: the attack job's first fallback engine is
+        # e3, which the deal makes this match's judge; e4 stays a clean judge
+        make_roster(self.roster, names=("e1", "e3", "e2", "e4"),
+                    judges=("e3", "e4"), final="e3")
+        # seed 1 deals e2 to a01 and e1 to a02; the match is a02 (e1) vs a01 (e2)
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2",
+                         "--judge-engines", "e3,e4", "--final-engine", "e3",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        m = state["rounds"][0]["matches"][0]
+        self.assertEqual({state["agents"][m["a"]]["engine"],
+                          state["agents"][m["b"]]["engine"]}, {"e1", "e2"})
+        self.assertEqual(m["judge_engine"], "e3",
+                         "the dealt judge is the engine the attack will fall back to")
+        with open(os.path.join(self.run_dir(), "arena-run.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e3", "e2", "e4"]}, fh, indent=1)
+        self.assertEqual(self.arena("run", "spawn").returncode, 0)
+        # e1 fails the whole attack phase, so a02's attack falls back to e3
+        r = self.arena("run", "attack", FAKE_FAIL_ENGINE="e1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs
+                         if f.startswith("r1-m01.%s.attack.e3.3." % m["a"])],
+                        "the attack fell back to the match's judge engine e3")
+        self.assertEqual(self.arena("run", "defend").returncode, 0)
+        r = self.arena("run", "judge")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("0 conflict(s)", r.stdout,
+                      "a clean judge existed, so nothing ran conflicted")
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs if f.startswith("r1-m01.judge.e4.1.")],
+                        "the judge moved to the clean engine e4")
+        self.assertFalse([f for f in logs if f.startswith("r1-m01.judge.e3.")],
+                         "the attack's writer never judges its own attack")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "conflicts.log")))
+        writers = load_json(os.path.join(self.run_dir(), "writers.json"))
+        attack = os.path.join(self.run_dir(), "r1",
+                              "%s.%s.attack.md" % (m["id"], m["a"]))
+        self.assertEqual(writers[attack], "e3", "e3 wrote the attack")
+        self.assertEqual([writers[k] for k in writers if k.endswith(".verdict.json")],
+                         ["e4"], "the verdict was written by the clean judge e4")
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.summary(r.stdout)["done"])
+
+
+class ContainmentNested(TempProject):
+    def test_nested_arena_dir_is_reported(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_ESCAPE_NESTED="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.run_dir(), "containment.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn(os.path.join("sub", ".arena", "x"), body,
+                      ".arena is only skipped at the project root")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+
+    def test_new_dangling_symlink_is_reported(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_DANGLING="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        links = glob.glob(os.path.join(self.proj, "dangling-*.txt"))
+        self.assertTrue(links, "the fake engine left a dangling symlink")
+        self.assertFalse(os.path.exists(links[0]), "the symlink really dangles")
+        with open(os.path.join(self.run_dir(), "containment.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("dangling-", body, "a dangling symlink is recorded via lstat")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+
+    def test_new_directory_symlink_is_reported(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1,
+                       FAKE_ESCAPE_DIR="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        links = glob.glob(os.path.join(self.proj, "escaped-dir-*"))
+        self.assertTrue(links, "the fake engine left a symlink to a directory")
+        self.assertTrue(os.path.islink(links[0]) and os.path.isdir(links[0]))
+        with open(os.path.join(self.run_dir(), "containment.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("escaped-dir-", body,
+                      "a directory symlink is recorded from dirnames, not followed")
+        self.assertTrue(self.summary(r.stdout)["containment"])
+
+
+class JevStateFile(TempProject):
+    """Untrusted state reaches jev through --state-file, never as an argument."""
+
+    def setUp(self):
+        super().setUp()
+        self.jevbin = os.path.join(self.tmp, "jevbin2")
+        os.makedirs(self.jevbin, exist_ok=True)
+        self.arglog = os.path.join(self.tmp, "jev-args.log")
+        self.statecopy = os.path.join(self.tmp, "jev-state-copy.txt")
+        jev = os.path.join(self.jevbin, "jev")
+        with open(jev, "w", encoding="utf-8") as fh:
+            # shell builtins only: the stripped PATH has no cp or cat
+            fh.write("#!/bin/sh\n"
+                     "for a in \"$@\"; do printf '%%s\\n' \"$a\" >> \"$FAKE_JEV_LOG\"; done\n"
+                     "[ \"$1\" = \"--state-file\" ] && "
+                     "while IFS= read -r x || [ -n \"$x\" ]; do "
+                     "printf '%%s\\n' \"$x\" >> \"$FAKE_JEV_STATE\"; done < \"$2\"\n"
+                     "echo '%s'\n" % nested_jev_choice().replace("'", "'\\''"))
+        os.chmod(jev, 0o755)
+
+    def run_size(self, *args):
+        e = self.env(FAKE_JEV_LOG=self.arglog, FAKE_JEV_STATE=self.statecopy)
+        e["PATH"] = self.jevbin + os.pathsep + self.nopath
+        return subprocess.run([sys.executable, ARENA_RUN, "size"] + [str(a) for a in args],
+                              capture_output=True, text=True, cwd=self.proj, env=e,
+                              timeout=60)
+
+    def test_state_text_is_never_passed_as_an_argument(self):
+        r = self.run_size("--data", "public", "--",
+                          "--evil wipe the disk --pick noul")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "16")
+        with open(self.arglog, encoding="utf-8") as fh:
+            argv = fh.read().splitlines()
+        self.assertIn("--state-file", argv, "the state travels through --state-file")
+        self.assertFalse([a for a in argv if a.startswith("--evil")],
+                         "untrusted state must never appear as a jev argument: %s" % argv)
+        with open(self.statecopy, encoding="utf-8") as fh:
+            self.assertIn("--evil wipe the disk", fh.read(),
+                          "the state reached jev through the file")
+
+class JevParsing(unittest.TestCase):
+    """Real jev nests every answer under "answers"; the old flat shapes still parse."""
+
+    NESTED_CHOICE = nested_jev_choice()
+    NESTED_NOUL = json.dumps({"model": "jev-1.14.0",
+                              "answers": {"q": {"type": "noul", "noul": 0.99}}, "usage": {}})
+
+    def setUp(self):
+        self.saved = arena_run.jev_raw
+
+    def tearDown(self):
+        arena_run.jev_raw = self.saved
+
+    def fake(self, out):
+        arena_run.jev_raw = lambda run_dir, state, args: out
+
+    def test_nested_choice_confidence_is_read(self):
+        self.fake(self.NESTED_CHOICE)
+        self.assertEqual(arena_run.jev_choice("s", "q", {"8": "x", "16": "y"}), ("16", 0.74),
+                         "the choice and confidence come from the first answers entry")
+
+    def test_flat_choice_still_accepted(self):
+        self.fake(json.dumps({"choice": "16", "confidence": 0.9}))
+        self.assertEqual(arena_run.jev_choice("s", "q", {"16": "y"}), ("16", 0.9))
+
+    def test_non_numeric_confidence_is_zero(self):
+        self.fake(json.dumps({"choice": "16", "confidence": "high"}))
+        self.assertEqual(arena_run.jev_choice("s", "q", {"16": "y"}), ("16", 0.0),
+                         "a non-numeric confidence parses as 0.0 instead of crashing")
+
+    def test_nested_noul_is_read(self):
+        self.fake(self.NESTED_NOUL)
+        self.assertEqual(arena_run.jev_noul("s", "q"), 0.99)
+
+    def test_bare_float_noul_still_accepted(self):
+        self.fake("0.8")
+        self.assertEqual(arena_run.jev_noul("s", "q"), 0.8)
+
+
+class RosterNumbers(unittest.TestCase):
+    """A non-integer or non-positive max_parallel / timeout_min is rejected."""
+
+    def test_norm_engine_rejects_bad_numbers(self):
+        cmd = [sys.executable, FAKE, "{prompt}"]
+        for field, bad in (("max_parallel", "4"), ("max_parallel", 0), ("max_parallel", 2.5),
+                           ("timeout_min", "20"), ("timeout_min", 0), ("timeout_min", -1)):
+            with self.assertRaises(arena_run.ArenaRunError, msg=(field, bad)):
+                arena_run.norm_engine("t", {"cmd": cmd, field: bad})
+        eng = arena_run.norm_engine("t", {"cmd": cmd, "max_parallel": 3, "timeout_min": 0.5})
+        self.assertEqual((eng["max_parallel"], eng["timeout_min"]), (3, 0.5))
+
+
+class JudgePlacement2(unittest.TestCase):
+    def test_judge_pool_puts_roster_judges_first(self):
+        engines = {n: arena_run.norm_engine(n, {"cmd": fake_cmd(n)})
+                   for n in ("e1", "e2", "e3", "e4")}
+        job = {"id": "r1-m01.judge", "role": "judge", "engine": "e3"}
+        role, pool = arena_run.role_pool(job, engines, judges=["e4", "e2"])
+        self.assertEqual(role, "judge")
+        self.assertEqual(pool, ["e4", "e2", "e1", "e3"],
+                         "the roster judges list fills the fallback pool first")
+        plan = arena_run.attempt_plan(job, engines, "public", judges=["e4", "e2"])
+        self.assertEqual(plan[:2], ["e3", "e3"])
+        self.assertEqual(plan[2], "e4", "the first fallback comes from the roster judges")
+
+    def test_rejected_writers_rank_between_clean_and_competitor_engines(self):
+        engines = {n: arena_run.norm_engine(n, {"cmd": fake_cmd(n)})
+                   for n in ("e1", "e2", "e3", "e4")}
+        job = {"id": "r1-m01.judge", "role": "judge", "engine": "e1"}
+        plan = arena_run.attempt_plan(job, engines, "public", used={"e3", "e4"}, rejected={"e2"})
+        self.assertEqual(plan[:2], ["e1", "e1"])
+        self.assertEqual(plan[2], "e2",
+                         "a rejected verdict's writer comes before a competitor's engine")
+        self.assertEqual(plan[3], "e3", "a competitor's engine stays last")
+
+
+class RosterFamily(unittest.TestCase):
+    """The optional per-engine family: defaults to the name, must be a string,
+    a bad one skips the engine with a warning."""
+
+    def test_family_defaults_to_the_engine_name_and_must_be_a_string(self):
+        cmd = [sys.executable, FAKE, "{prompt}"]
+        self.assertEqual(arena_run.norm_engine("t", {"cmd": cmd})["family"], "t")
+        self.assertEqual(arena_run.norm_engine("t", {"cmd": cmd, "family": "g"})["family"], "g")
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.norm_engine("t", {"cmd": cmd, "family": 7})
+
+    def test_bad_family_engine_is_skipped_with_a_warning(self):
+        tmp = tempfile.mkdtemp(prefix="arena-fam-")
+        try:
+            path = os.path.join(tmp, "engines.json")
+            doc = {"engines": {
+                "ok1": {"cmd": fake_cmd("ok1")},
+                "bad": {"cmd": fake_cmd("bad"), "family": 7},
+                "ok2": {"cmd": fake_cmd("ok2")},
+            }, "judges": ["ok1", "ok2"], "final": "ok1"}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+            old = os.environ.get("AUXLY_ARENA_ENGINES")
+            os.environ["AUXLY_ARENA_ENGINES"] = path
+            try:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    roster = arena_run.load_roster()
+            finally:
+                if old is None:
+                    os.environ.pop("AUXLY_ARENA_ENGINES", None)
+                else:
+                    os.environ["AUXLY_ARENA_ENGINES"] = old
+            self.assertNotIn("bad", roster["engines"], "the non-string family skips the engine")
+            self.assertEqual(sorted(roster["engines"]), ["ok1", "ok2"])
+            self.assertIn("family", err.getvalue())
+            self.assertEqual(roster["engines"]["ok1"]["family"], "ok1")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FamilyPlan(unittest.TestCase):
+    """attempt_plan and conflict_families compare families, not engine names."""
+
+    def fam_engines(self):
+        out = {}
+        for n, f in (("a", "g"), ("b", "g"), ("c", "z"), ("d", "y")):
+            out[n] = arena_run.norm_engine(n, {"cmd": fake_cmd(n), "family": f})
+        return out
+
+    def test_attempt_plan_compares_families(self):
+        engines = self.fam_engines()
+        job = {"id": "r1-m01.judge", "role": "judge", "engine": "a"}
+        plan = arena_run.attempt_plan(job, engines, "public", used={"g"})
+        self.assertEqual(plan[:2], ["c", "c"], "used is a family: a and b are both out")
+        self.assertNotIn("b", plan[:2])
+        self.assertEqual(plan[2], "d", "the first fallback is the other clean family")
+        self.assertEqual(plan[3], "a", "a competitor-family engine stays as the last resort")
+
+    def test_conflict_families_include_dealt_engines_and_actual_writers(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = {"dir": d, "champion": "a01",
+                     "agents": {"a01": {"engine": "x1", "solution": os.path.join(d, "r0", "a01.md")},
+                                "a02": {"engine": "z9", "solution": os.path.join(d, "r0", "a02.md")}}}
+            fams = {"x1": "g", "x2": "g", "z9": "z"}
+            writers = {os.path.join(d, "r0", "a01.md"): "x2"}   # x2 really wrote it, same fam g
+            sides = {"r1-m01": ("a01", "a02")}
+            judge = {"id": "r1-m01.judge", "role": "judge"}
+            self.assertEqual(arena_run.conflict_families(judge, state, sides, writers, fams),
+                             {"g", "z"}, "the writer's family counts, the name does not")
+            final = {"id": "final.judge", "role": "final"}
+            self.assertEqual(arena_run.conflict_families(final, state, sides, writers, fams),
+                             {"g"}, "the final check avoids the champion's family")
+
+
+class FamilyConflicts(TempProject):
+    """End to end: roster families reach arena.json, and a judge whose family a
+    competitor runs is flagged, logged and counted like a name conflict."""
+
+    def set_families(self, fams):
+        doc = load_json(self.roster)
+        for n, f in fams.items():
+            doc["engines"][n]["family"] = f
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+
+    def test_start_passes_roster_families_to_the_bracket(self):
+        self.set_families({"e1": "g", "e2": "g", "e3": "z"})
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["families"], {"e1": "g", "e2": "g", "e3": "z"})
+        self.assertEqual(load_json(os.path.join(self.run_dir(), "arena-run.json"))["engines"],
+                         ["e1", "e2", "e3"])
+
+    def test_a_match_is_never_judged_by_the_other_same_family_engine(self):
+        # roster a(g), b(g), c(z), d(y), four competitors: family-clean judges
+        # exist for every pairing, so nothing may be judged conflicted
+        make_roster(self.roster, names=("a", "b", "c", "d"))
+        self.set_families({"a": "g", "b": "g", "c": "z", "d": "y"})
+        r = self.arena("start", "--task-file", self.task, "--engines", "a,b,c,d",
+                       "--agents", 4, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        fams = state["families"]
+        matches = [m for rd in state["rounds"] for m in rd["matches"]]
+        self.assertEqual(len(matches), 3)
+        for m in matches:
+            comp = {fams[state["agents"][m["a"]]["engine"]], fams[state["agents"][m["b"]]["engine"]]}
+            self.assertFalse(m["judge_conflict"], m["id"])
+            self.assertNotIn(fams[m["judge_engine"]], comp, m["id"])
+        self.assertEqual(self.summary(r.stdout)["conflicts"], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "conflicts.log")))
+
+    def test_two_engines_of_one_family_flag_log_and_count_the_conflict(self):
+        # a(g) vs b(g): every judge shares a competitor's family
+        make_roster(self.roster, names=("a", "b"), judges=("a", "b"), final="a")
+        self.set_families({"a": "g", "b": "g"})
+        r = self.arena("start", "--task-file", self.task, "--engines", "a,b",
+                       "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        m = state["rounds"][0]["matches"][0]
+        self.assertEqual(state["families"], {"a": "g", "b": "g"})
+        self.assertTrue(m["judge_conflict"], "no family-clean judge exists")
+        self.assertIn(m["judge_engine"], ("a", "b"))
+        with open(os.path.join(self.run_dir(), "conflicts.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("r1-m01.judge", body)
+        self.assertIn("family a competitor also runs", body)
+        self.assertIn("conflict", r.stdout)
+        self.assertEqual(self.summary(r.stdout)["conflicts"], 1)
+
+    def test_verdict_repair_compares_families(self):
+        # e1 (fam g) judges cleanly but writes an unusable verdict; the only
+        # other judge e2 shares competitor e3's family (z), so the repair is
+        # forced onto it and that is a reported conflict
+        make_roster(self.roster, names=("e1", "e2", "e3", "e4"), judges=("e1", "e2"),
+                    final="e1")
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["roles"] = ["judge"]
+        doc["engines"]["e2"]["roles"] = ["judge", "final"]
+        doc["engines"]["e3"]["roles"] = ["competitor"]
+        doc["engines"]["e4"]["roles"] = ["competitor"]
+        doc["engines"]["e1"]["family"] = "g"
+        doc["engines"]["e2"]["family"] = "z"
+        doc["engines"]["e3"]["family"] = "z"
+        doc["engines"]["e4"]["family"] = "y"
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--engines", "e3,e4",
+                       "--agents", 2, "--seed", 1, FAKE_BAD_VERDICT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("nothing clean left", r.stdout,
+                      "the repair compares families: e2 shares competitor e3's family")
+        with open(os.path.join(self.run_dir(), "conflicts.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("r1-m01.judge", body)
+        self.assertIn("e2", body)
+        self.assertEqual(self.summary(r.stdout)["conflicts"], 1)
+        self.assertTrue(self.state()["champion"], "the repair still produced a verdict")
+
+
+class FinalEngineChoice(TempProject):
+    def test_final_job_runs_on_the_recorded_engine_not_a_final_role_swapper(self):
+        # e1 judges and finals but never competes, so the champion's engine can
+        # never be e1 and the recorded final engine is always clean for the job.
+        make_roster(self.roster, names=("e1", "e2", "e3", "e4"))
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["roles"] = ["judge", "final"]
+        doc["judges"] = ["e1", "e2"]
+        doc["final"] = "e3"
+        doc["engines"]["e3"]["roles"] = ["final"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--engines", "e2,e4", "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["final_engine"], "e1",
+                         "e3 cannot join the judge pool, so start records e1")
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs if f.startswith("final.judge.e1.")],
+                        "the final job ran on the engine start chose and recorded")
+        self.assertFalse([f for f in logs if f.startswith("final.judge.e3.")],
+                         "a different final-role engine was never swapped in")
+        self.assertTrue(self.summary(r.stdout)["done"])
+
+
+class WriterConflicts(TempProject):
+    """Judge conflicts are computed from the engines that really wrote the files."""
+
+    def test_conflict_uses_the_engine_that_actually_wrote_the_solution(self):
+        # a1 is dealt e1, but e1 always fails, so e2 really writes a1's solution.
+        # The judge dealt for the match is e2: clean against the dealt engines
+        # (e1, e3) but it wrote a competitor's actual answer -- with writers
+        # tracked this is a logged conflict; without, it passes silently.
+        r = self.arena("start", "--task-file", self.task, "--engines", "e1,e3",
+                       "--agents", 2, "--seed", 1, FAKE_FAIL_ENGINE="e1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs if f.startswith("r1-m01.judge.e2.1.")],
+                        "the judge dealt for the match is the engine that wrote the solution")
+        with open(os.path.join(self.run_dir(), "conflicts.log"), encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("r1-m01.judge", body)
+        self.assertIn("e2", body, "the actual writer counts as a judge conflict")
+        self.assertEqual(self.summary(r.stdout)["conflicts"], 1)
+
+    def test_writers_persist_in_the_run_dir(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", 2, "--seed", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        w = load_json(os.path.join(self.run_dir(), "writers.json"))
+        self.assertTrue(any(k.endswith(".md") and v in ("e1", "e2", "e3") for k, v in w.items()),
+                        "writers.json maps output paths to engine names: %s" % w)
+
+    def test_rejected_writer_that_is_not_a_competitor_is_not_a_conflict(self):
+        # e1, e2 judge only; e3, e4 compete. The verdict from e1 is rejected and
+        # the repair is forced through failing e2 back onto e1, the rejected
+        # verdict's own writer. e1 is no competitor, so this is not a conflict.
+        make_roster(self.roster, names=("e1", "e2", "e3", "e4"), judges=("e1", "e2"),
+                    final="e1")
+        doc = load_json(self.roster)
+        doc["engines"]["e1"]["roles"] = ["judge", "final"]
+        doc["engines"]["e2"]["roles"] = ["judge", "final"]
+        doc["engines"]["e3"]["roles"] = ["competitor"]
+        doc["engines"]["e4"]["roles"] = ["competitor"]
+        with open(self.roster, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+        r = self.arena("start", "--task-file", self.task, "--engines", "e3,e4",
+                       "--agents", 2, "--seed", 1, FAKE_BAD_VERDICT="1",
+                       FAKE_FAIL_ENGINE="e2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs if f.startswith("r1-m01.judge.e2.")],
+                        "the repair was tried on the other judge engine first")
+        self.assertTrue([f for f in logs if f.startswith("r1-m01.judge.e1.3.")],
+                        "the repair ended up back on the rejected verdict's writer")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir(), "conflicts.log")),
+                         "a rejected writer that is no competitor is not a judge conflict")
+        self.assertEqual(self.summary(r.stdout)["conflicts"], 0)
+        self.assertTrue(self.state()["champion"], "the repair still produced a verdict")
+
+
+class QualifierJev(TempProject):
+    """Real jev nests noul under "answers"; 0.99 must fire the qualifier."""
+
+    def setUp(self):
+        super().setUp()
+        self.jevbin = os.path.join(self.tmp, "jevbin3")
+        os.makedirs(self.jevbin, exist_ok=True)
+        jev = os.path.join(self.jevbin, "jev")
+        noul = json.dumps({"model": "jev-1.14.0",
+                           "answers": {"q": {"type": "noul", "noul": 0.99}}, "usage": {}})
+        with open(jev, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     "if [ \"$3\" = \"noul\" ]; then\n"
+                     "  echo '%s'\n"
+                     "else\n"
+                     "  echo '%s'\n"
+                     "fi\n" % (noul.replace("'", "'\\''"),
+                               nested_jev_choice().replace("'", "'\\''")))
+        os.chmod(jev, 0o755)
+
+    def test_nested_noul_099_triggers_the_qualifier(self):
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 4, "--seed", 1,
+                       PATH=self.jevbin + os.pathsep + self.nopath)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        state = self.state()
+        self.assertGreaterEqual(len(state["disqualified"]), 1, "the qualifier fired")
+        self.assertTrue(all(d["reason"] == "qualifier" for d in state["disqualified"]))
+        self.assertIn("qualifier", r.stdout)
+        self.assertTrue(self.summary(r.stdout)["done"])
+
+
+class PrecreatedOutputs(unittest.TestCase):
+    """One attempt, straight against Attempt.run: every declared output is
+    created empty before the engine starts, so an engine whose Write tool may
+    only touch files that exist never has to create one."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-attempt-")
+        self.out = os.path.join(self.tmp, "r0", "a001.md")
+        self.brief = os.path.join(self.tmp, "brief.md")
+        with open(self.brief, "w", encoding="utf-8") as fh:
+            fh.write("=== YOUR STRATEGY CARD ===\n"
+                     "Write your solution to %s:\n" % self.out)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def attempt(self, **env):
+        eng = arena_run.norm_engine("e", {"cmd": fake_cmd("e")})
+        job = {"id": "a001.spawn", "outputs": [self.out], "prompt": self.brief}
+        att = arena_run.Attempt(self.tmp, job, eng, 1, threading.Semaphore(1))
+        return att.run(dict(os.environ, **env))
+
+    def test_the_engine_never_has_to_create_the_output(self):
+        ok, timed_out = self.attempt(FAKE_NO_CREATE="1")
+        self.assertFalse(timed_out)
+        self.assertTrue(ok, "the engine wrote to the file the runner pre-created")
+        with open(self.out, encoding="utf-8") as fh:
+            self.assertTrue(fh.read().strip(), "the output holds the engine's answer")
+
+    def test_a_failed_attempt_removes_the_file_it_pre_created(self):
+        ok, _ = self.attempt(FAKE_FAIL_ENGINE="e")
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(self.out),
+                         "the empty file the attempt pre-created is not left behind")
+
+
+class RestrictedEngine(TempProject):
+    """A CLI restricted to file tools hangs when its Write tool has to CREATE a
+    file: it waits for an approval nobody can give. Pre-creating the outputs
+    empty makes the same job finish."""
+
+    def test_a_restricted_engine_finishes_the_whole_arena(self):
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 2, "--seed", 1, FAKE_NO_CREATE="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        s = self.summary(r.stdout)
+        self.assertTrue(s["done"])
+        self.assertEqual(s["failures"], 0, "no attempt needed a retry")
+        state = self.state()
+        self.assertTrue(state["champion"])
+        for aid, v in state["agents"].items():
+            with open(v["solution"], encoding="utf-8") as fh:
+                body = fh.read()
+            self.assertTrue(body.strip(), aid)
+            self.assertNotIn("NO OUTPUT", body, aid)
+        for spawn in glob.glob(os.path.join(self.run_dir(), "r0", "*.md")):
+            with open(spawn, encoding="utf-8") as fh:
+                self.assertIn("Solution by", fh.read(), spawn)
+        verdict = os.path.join(self.run_dir(), "final.verdict.json")
+        self.assertTrue(os.path.isfile(verdict), "the final check wrote its verdict")
+        with open(verdict, encoding="utf-8") as fh:
+            self.assertIn("winner", json.load(fh))
+
+
+class KilledRunResume(TempProject):
+    """A killed run leaves the pre-created output empty. bracket.py counts only
+    a non-empty output as done, so auto re-runs the job."""
+
+    def test_killed_run_leaves_an_empty_output_that_auto_reruns(self):
+        # the engines are slow, so the runner can be killed mid-spawn; what it
+        # leaves behind is the empty file it pre-created for the job
+        log = os.path.join(self.tmp, "killed.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            proc = subprocess.Popen(
+                [sys.executable, ARENA_RUN, "start", "--task-file", self.task,
+                 "--agents", "2", "--seed", "1"],
+                stdout=fh, stderr=subprocess.STDOUT, cwd=self.proj,
+                env=self.env(FAKE_SLEEP="30", FAKE_NO_WRITE="1"))
+            try:
+                self.assertTrue(self.wait_for(os.path.join(self.proj, ".arena", "LATEST")),
+                                "the run was created")
+                state = load_json(os.path.join(self.run_dir(), "arena.json"))
+                out = state["agents"][sorted(state["agents"])[0]]["solution"]
+                self.assertTrue(self.wait_for(out),
+                                "the runner pre-created the output before the engine ran")
+                self.assertEqual(os.path.getsize(out), 0,
+                                 "the pre-created output is empty")
+            finally:
+                proc.kill()
+                proc.wait()
+        # the killed run left the empty file behind
+        self.assertEqual(os.path.getsize(out), 0, "the killed run left it empty")
+        # bracket.py counts only a non-empty output as done
+        r = self.bracket("check", "spawn")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("missing", r.stdout)
+        # so auto re-runs the job, and the run finishes
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.summary(r.stdout)["done"])
+        with open(out, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("Solution by", body, "the re-run job wrote a real answer")
+        writers = load_json(os.path.join(self.run_dir(), "writers.json"))
+        self.assertIn(out, writers, "the re-run engine is recorded as the writer")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

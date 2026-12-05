@@ -1,0 +1,62 @@
+{
+  "_comment": "Copy to ~/.config/auxly-arena/engines.json (or point AUXLY_ARENA_ENGINES at it) and edit. Keys starting with _ are comments and are ignored. {prompt} in a cmd is replaced by the one-line instruction ('Read <brief> and follow it exactly. It is your whole brief.'); {brief} by the brief path. A leading ~ and $HOME are expanded in every cmd element. data: which run data classes this engine may see (public / customer / region); an engine only runs jobs for a class listed here. roles: which job kinds it may take (competitor covers attacker and defender jobs too). family: optional model family name (default: the engine's own name); two engine names can run one model family (e.g. two Gemini models behind one CLI), and a judge never shares a family with a competitor it judges - set the same family on both. quota_match: an optional regex against one ai-spend row; if that row shows 98% or more the engine is skipped for that start.",
+  "_note": "Engines should get only the tools they need: an arena job just reads its brief and writes its output files in the run dir, so wherever the CLI supports tool restriction (claude's --tools), limit it to file tools.",
+  "engines": {
+    "claude": {
+      "cmd": ["claude", "-p", "{prompt}", "--tools", "Read,Write,Edit,Glob,Grep",
+              "--permission-mode", "acceptEdits"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public"],
+      "roles": ["competitor", "judge", "final"],
+      "enabled": true
+    },
+    "codex": {
+      "cmd": ["codex", "exec", "--skip-git-repo-check", "--full-auto", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public"],
+      "roles": ["competitor", "judge", "final"]
+    },
+    "gemini": {
+      "cmd": ["gemini", "--yolo", "-p", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public"],
+      "roles": ["competitor", "judge", "final"]
+    },
+    "agy": {
+      "cmd": ["agy", "--dangerously-skip-permissions", "--print", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public"],
+      "roles": ["competitor", "judge", "final"]
+    },
+    "opencode": {
+      "cmd": ["opencode", "run", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public"],
+      "roles": ["competitor"]
+    },
+    "kimi": {
+      "cmd": ["kimi", "--yolo", "-p", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public", "customer"],
+      "roles": ["competitor", "judge", "final"]
+    },
+    "qwen": {
+      "cmd": ["qwen", "-y", "-p", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["public"],
+      "roles": ["competitor", "judge", "final"],
+      "quota_match": "qwen",
+      "enabled": true
+    }
+  },
+  "judges": ["claude", "codex", "gemini"],
+  "final": "claude",
+  "max_parallel": 4
+}
