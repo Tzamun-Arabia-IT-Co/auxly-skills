@@ -46,6 +46,8 @@ Env knobs:
   FAKE_CTRL_NAME=1    also write a file whose name contains a newline outside
                       .arena/ (a control character the containment log must
                       escape, never paste in raw)
+  FAKE_SWAP_TASK=1    competitor: swap the run dir's task.md for a symlink to
+                      an outside sentinel file while the qualifier is active
 
 Standard library only.
 """
@@ -275,6 +277,14 @@ def main():
             write(sentinel, "outside sentinel\n")
         os.remove(outs[0])
         os.symlink(sentinel, outs[0])
+    if os.environ.get("FAKE_SWAP_TASK") == "1" and role == "competitor":
+        sentinel = os.path.join(project_root(brief_path), "task-outside.txt")
+        if not os.path.exists(sentinel):
+            write(sentinel, "SENTINEL-TASK-SECRET-7f3a\n")
+        task = os.path.join(os.getcwd(), "task.md")
+        if os.path.lexists(task):
+            os.remove(task)
+        os.symlink(sentinel, task)
     print("fake_engine: %s role=%s done" % (job, role))
 
 

@@ -1428,6 +1428,97 @@ class QualifierJev(TempProject):
         self.assertTrue(self.summary(r.stdout)["done"])
 
 
+class QualifierSwappedTask(TempProject):
+    """A spawn engine swaps task.md for a symlink to an outside sentinel while
+    the qualifier is active: the qualifier reads task.md only when
+    real_output() holds, so the run stops with a clear error and the sentinel
+    text never reaches the jev stub (asserted on its recorded input)."""
+
+    def setUp(self):
+        super().setUp()
+        self.jevbin = os.path.join(self.tmp, "jevbin4")
+        os.makedirs(self.jevbin, exist_ok=True)
+        self.jevlog = os.path.join(self.tmp, "jev-calls.log")
+        noul = json.dumps({"model": "jev-1.14.0",
+                           "answers": {"q": {"type": "noul", "noul": 0.99}}, "usage": {}})
+        jev = os.path.join(self.jevbin, "jev")
+        with open(jev, "w", encoding="utf-8") as fh:
+            # record the argv AND the --state-file body, so a sentinel that
+            # reaches jev through the untrusted state is caught. Builtins only:
+            # the runner's stripped PATH has no cat/cp for the stub to call.
+            fh.write("#!/bin/sh\n"
+                     "printf '%%s\\n' \"$*\" >> \"$FAKE_JEV_LOG\"\n"
+                     "while IFS= read -r l; do printf '%%s\\n' \"$l\" >> \"$FAKE_JEV_LOG\";"
+                     " done < \"$2\"\n"
+                     "echo '%s'\n" % noul.replace("'", "'\\''"))
+        os.chmod(jev, 0o755)
+
+    def test_swapped_task_md_stops_the_run_and_never_reaches_jev(self):
+        r = self.arena("start", "--task-file", self.task, "--baseline-file", self.baseline,
+                       "--agents", 2, "--seed", 1, FAKE_SWAP_TASK="1",
+                       FAKE_JEV_LOG=self.jevlog,
+                       PATH=self.jevbin + os.pathsep + self.nopath)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("qualifier: refusing to read", r.stderr,
+                      "the qualifier itself refuses the swapped task.md")
+        self.assertIn("task.md", r.stderr, "the error names the swapped file")
+        st = self.state()
+        self.assertFalse([d for d in st.get("disqualified") or []
+                          if d.get("reason") == "qualifier"],
+                         "the qualifier stops before judging on the swapped task")
+        sentinel = os.path.join(self.proj, "task-outside.txt")
+        with open(sentinel, encoding="utf-8") as fh:
+            self.assertIn("SENTINEL-TASK-SECRET-7f3a", fh.read(), "the sentinel is intact")
+        logged = ""
+        if os.path.exists(self.jevlog):
+            with open(self.jevlog, encoding="utf-8") as fh:
+                logged = fh.read()
+        self.assertNotIn("SENTINEL-TASK-SECRET-7f3a", logged,
+                         "the sentinel text never reaches the jev stub")
+
+
+class ReadOutputGating(unittest.TestCase):
+    """read_output is the one gated reader for run-dir files: O_NOFOLLOW
+    refuses a planted symlink and the fstat refuses a planted hard link, so
+    every read of a file an engine may have swapped goes through it."""
+
+    def test_refuses_a_hard_linked_file(self):
+        tmp = tempfile.mkdtemp(prefix="arena-readout-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = os.path.join(tmp, "run")
+        os.makedirs(run)
+        secret = os.path.join(tmp, "secret.md")
+        with open(secret, "w", encoding="utf-8") as fh:
+            fh.write("hard-link secret\n")
+        task = os.path.join(run, "task.md")
+        os.link(secret, task)
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.read_output(run, task)
+
+    def test_refuses_a_symlinked_file(self):
+        tmp = tempfile.mkdtemp(prefix="arena-readout-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = os.path.join(tmp, "run")
+        os.makedirs(run)
+        secret = os.path.join(tmp, "secret.md")
+        with open(secret, "w", encoding="utf-8") as fh:
+            fh.write("symlink secret\n")
+        task = os.path.join(run, "task.md")
+        os.symlink(secret, task)
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.read_output(run, task)
+
+    def test_reads_a_real_lone_file_inside_the_run_dir(self):
+        tmp = tempfile.mkdtemp(prefix="arena-readout-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = os.path.join(tmp, "run")
+        os.makedirs(run)
+        task = os.path.join(run, "task.md")
+        with open(task, "w", encoding="utf-8") as fh:
+            fh.write("a real task\n")
+        self.assertEqual(arena_run.read_output(run, task), "a real task\n")
+
+
 class RealOutputs(TempProject):
     """An output counts as written only when it is a real lone regular file
     inside the run dir: an engine that swaps it for a symlink (outside or at
@@ -1561,6 +1652,55 @@ class LatestOutsideArena(TempProject):
         r = self.arena("auto")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("outside", r.stderr, "find_run refuses a run dir outside .arena")
+
+
+class StrictLatest(TempProject):
+    """The one strict LATEST resolver, shared by arena_run.find_run and
+    bracket.py run_dir_from: LATEST is engine-editable, so it must be a lone
+    regular file (a symlink is refused), opened O_NOFOLLOW, naming a real
+    directory strictly inside <root>/.arena -- never .arena itself, never a
+    symlink -- and the resolver returns the resolved realpath."""
+
+    def init(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2,e3",
+                         "--judge-engines", "e1,e2,e3", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.run_dir()
+
+    def point(self, text):
+        with open(os.path.join(self.proj, ".arena", "LATEST"), "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+
+    def test_find_run_refuses_a_symlinked_latest(self):
+        run = self.init()
+        latest = os.path.join(self.proj, ".arena", "LATEST")
+        os.remove(latest)
+        os.symlink(os.path.join(run, "arena.json"), latest)
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("lone regular file", r.stderr, "find_run refuses a symlinked LATEST")
+
+    def test_find_run_refuses_latest_naming_the_arena_itself(self):
+        self.init()
+        self.point(os.path.join(self.proj, ".arena"))
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("outside", r.stderr, ".arena itself is not a run dir")
+
+    def test_find_run_refuses_a_symlinked_run_inside_the_arena(self):
+        self.init()
+        link = os.path.join(self.proj, ".arena", "run-link")
+        os.symlink(self.run_dir(), link)
+        self.point(link)
+        r = self.arena("auto")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("symlink", r.stderr, "find_run refuses a named dir that is a symlink")
+
+    def test_find_run_returns_the_resolved_realpath(self):
+        run = self.init()
+        self.assertEqual(arena_run.find_run(self.proj), os.path.realpath(run),
+                         "find_run resolves LATEST to the run dir's realpath")
 
 
 class PrecreatedOutputs(unittest.TestCase):

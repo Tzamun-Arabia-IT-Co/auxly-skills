@@ -303,28 +303,44 @@ def bracket_ok(root, *args, dir=None):
 
 
 def find_run(root):
+    """The one strict LATEST resolver. LATEST is engine-editable: it must be a
+    lone regular file (a symlink, or any other kind, is refused), it is opened
+    O_NOFOLLOW, and it may name only a real directory strictly inside
+    <root>/.arena -- never .arena itself, never a symlink -- so a forged or
+    repointed pointer can never send the runner somewhere else. Returns the
+    resolved realpath, never the raw string."""
     latest = os.path.join(root, ROOT_DIR, LATEST)
-    if not os.path.isfile(latest):
+    arena_real = os.path.realpath(os.path.join(root, ROOT_DIR))
+    try:
+        st = os.lstat(latest)
+    except OSError:
         raise ArenaRunError("no arena here: %s does not exist. Run start first, "
                             "or run auto from the directory init ran in." % latest)
-    with open(latest, encoding="utf-8") as fh:
-        d = fh.read().strip()
-    # LATEST is engine-editable: accept only a run dir that really lives in
-    # this project's .arena, so a repointed pointer can never send the runner
-    # into a forged directory somewhere else.
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ArenaRunError("%s is not a lone regular file; refusing to follow it" % latest)
+    try:
+        fd = os.open(latest, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            d = fh.read().strip()
+    except OSError as e:
+        raise ArenaRunError("%s is not a lone regular file; refusing to follow it (%s)"
+                            % (latest, e))
+    if os.path.islink(d):
+        raise ArenaRunError("%s names %s, itself a symlink; refusing to run there"
+                            % (latest, d))
     run_real = os.path.realpath(d)
-    arena_real = os.path.realpath(os.path.join(root, ROOT_DIR))
-    if not (run_real == arena_real or run_real.startswith(arena_real + os.sep)):
-        raise ArenaRunError("%s names %s, outside %s; refusing to run there"
-                            % (latest, d, ROOT_DIR))
-    if not os.path.isfile(os.path.join(d, "arena.json")):
+    if not run_real.startswith(arena_real + os.sep):
+        raise ArenaRunError("%s names %s, outside %s or %s itself; refusing to run there"
+                            % (latest, d, ROOT_DIR, ROOT_DIR))
+    if not os.path.isfile(os.path.join(run_real, "arena.json")):
         raise ArenaRunError("%s names a run with no arena.json in it" % latest)
-    return d
+    return run_real
 
 
 def load_state(run_dir):
-    with open(os.path.join(run_dir, "arena.json"), encoding="utf-8") as fh:
-        return json.load(fh)
+    """arena.json is a control file, but a run-dir file all the same: read it
+    through read_output so a planted symlink is refused, never followed."""
+    return json.loads(read_output(run_dir, os.path.join(run_dir, "arena.json")))
 
 
 def load_meta(run_dir, no_jev=None, max_parallel=None):
@@ -338,8 +354,7 @@ def load_meta(run_dir, no_jev=None, max_parallel=None):
             "data class cannot be known; re-run start instead of guessing"
             % (META_FILE, run_dir))
     try:
-        with open(path, encoding="utf-8") as fh:
-            meta = json.load(fh)
+        meta = json.loads(read_output(run_dir, path))
     except ValueError as e:
         raise ArenaRunError("%s in %s is not valid JSON (%s); fix it or re-run start"
                             % (META_FILE, run_dir, e))
@@ -373,11 +388,10 @@ def load_writers(run_dir):
     path = os.path.join(run_dir, "writers.json")
     if os.path.isfile(path):
         try:
-            with open(path, encoding="utf-8") as fh:
-                d = json.load(fh)
+            d = json.loads(read_output(run_dir, path))
             if isinstance(d, dict):
                 return {str(k): str(v) for k, v in d.items()}
-        except (ValueError, OSError):
+        except (ValueError, OSError, ArenaRunError):
             pass
     return {}
 
@@ -489,7 +503,8 @@ def file_hash(path):
     if os.path.islink(path):
         return "symlink:%d:%d" % (st.st_ino, st.st_mtime_ns)
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)   # a race swap is refused
+        with os.fdopen(fd, "rb") as fh:
             return hashlib.sha256(fh.read()).hexdigest()
     except OSError as e:
         return "unreadable:%d" % e.errno
@@ -625,6 +640,37 @@ def real_output(run_dir, path):
     return inside_run(run_dir, path)
 
 
+def read_output(run_dir, path, errors="strict"):
+    """Read a run-dir file that any engine may have swapped: open it
+    O_NOFOLLOW (the kernel refuses a planted symlink outright), then accept the
+    open fd only when fstat says it is a lone regular file (st_nlink == 1, so
+    a planted hard link counts out) and the path resolves inside the run dir.
+    Every read of a run-dir file after any engine may have run goes through
+    this, real_output alone cannot close the check-then-open race."""
+    run = os.path.realpath(run_dir)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:               # O_NOFOLLOW: a planted symlink is ELOOP
+        raise ArenaRunError("refusing to read %s: %s" % (path, e))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ArenaRunError("refusing to read %s: it is not a lone regular file "
+                                "(a hard link is planted there)" % path)
+        real = os.path.realpath(path)
+        if not (real == run or real.startswith(run + os.sep)):
+            raise ArenaRunError("refusing to read %s: it resolves outside the run dir %s"
+                                % (path, run_dir))
+        with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
+            return fh.read()
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def build_cmd(eng, brief_path):
     line = BRIEF_LINE % brief_path
     filled = [_expand(x).replace("{prompt}", line).replace("{brief}", brief_path)
@@ -746,13 +792,8 @@ class Attempt:
         jev or anywhere else. The log is read only while it is still the lone
         regular file this attempt created."""
         try:
-            st = os.lstat(self.log)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                return "failed"
-            with open(self.log, encoding="utf-8", errors="replace") as fh:
-                fh.seek(max(0, os.path.getsize(self.log) - 4000))
-                tail = fh.read()[-4000:]
-        except OSError:
+            tail = read_output(self.run_dir, self.log, errors="replace")[-4000:]
+        except (OSError, ArenaRunError):
             tail = ""
         low = tail.lower()
         return "limit" if any(p in low for p in LIMIT_PATTERNS) else "failed"
@@ -1019,8 +1060,13 @@ def qualifier(root, run_dir, meta, hashes=None):
     if not jev_ready(meta):
         return
     state = load_state(run_dir)
-    with open(os.path.join(run_dir, "task.md"), encoding="utf-8") as fh:
-        task = fh.read()
+    # task.md is read only when real_output holds: a spawn engine may swap it
+    # for a symlink to anything, and its text goes straight into the jev state
+    task_path = os.path.join(run_dir, "task.md")
+    if not real_output(run_dir, task_path):
+        raise ArenaRunError("qualifier: refusing to read %s: it is not a real file "
+                            "inside the run dir (an engine swapped it)" % task_path)
+    task = read_output(run_dir, task_path)
     for aid in sorted(state["agents"]):
         sol = state["agents"][aid]["solution"]
         if not inside_run(run_dir, sol):
@@ -1029,8 +1075,7 @@ def qualifier(root, run_dir, meta, hashes=None):
             continue
         if not real_output(run_dir, sol):
             continue
-        with open(sol, encoding="utf-8", errors="replace") as fh:
-            body = fh.read()
+        body = read_output(run_dir, sol, errors="replace")
         prob = jev_noul(task[:3000] + body[:8000], QUALIFIER_QUESTION, run_dir=run_dir)
         if prob is None or prob < 0.85:
             continue

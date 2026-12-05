@@ -1221,6 +1221,110 @@ class LatestPointer(TempDir):
         self.assertTrue(os.path.isfile(os.path.join(d, "arena.json")), "it names the new run")
 
 
+class StrictLatest(TempDir):
+    """bracket.py uses the one strict LATEST resolver: without --dir it accepts
+    only a lone regular .arena/LATEST naming a real directory strictly inside
+    .arena (never a symlinked LATEST, never .arena itself, never a run outside,
+    never a symlinked run inside) and returns the resolved realpath."""
+
+    class Args:
+        dir = None
+
+    def seeded(self, name):
+        proj = os.path.join(self.tmp, name)
+        os.makedirs(os.path.join(proj, ".arena"))
+        task = os.path.join(self.tmp, name + "-task.md")
+        write(task, "t")
+        env = dict(os.environ, AUXLY_ARENA_CHILD="")
+        r = subprocess.run([sys.executable, BRACKET, "init", "--seed", "1",
+                            "--task-file", task, "--agents", "2"],
+                           capture_output=True, text=True, cwd=proj, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return proj, read(os.path.join(proj, ".arena", "LATEST")).strip()
+
+    def cwd(self, proj):
+        old = os.getcwd()
+        os.chdir(proj)
+        self.addCleanup(os.chdir, old)
+
+    def test_run_dir_from_refuses_a_symlinked_latest(self):
+        proj, run = self.seeded("s1")
+        latest = os.path.join(proj, ".arena", "LATEST")
+        os.remove(latest)
+        os.symlink(os.path.join(run, "arena.json"), latest)
+        self.cwd(proj)
+        with self.assertRaises(B.ArenaError):
+            B.run_dir_from(self.Args())
+
+    def test_run_dir_from_refuses_latest_naming_the_arena_itself(self):
+        proj, _ = self.seeded("s2")
+        write(os.path.join(proj, ".arena", "LATEST"), os.path.join(proj, ".arena") + "\n")
+        self.cwd(proj)
+        with self.assertRaises(B.ArenaError):
+            B.run_dir_from(self.Args())
+
+    def test_run_dir_from_refuses_a_run_outside_the_arena(self):
+        proj, _ = self.seeded("s3")
+        decoy = os.path.join(self.tmp, "decoy-run")
+        os.makedirs(decoy)
+        write(os.path.join(decoy, "arena.json"), "{}\n")
+        write(os.path.join(proj, ".arena", "LATEST"), decoy + "\n")
+        self.cwd(proj)
+        with self.assertRaises(B.ArenaError):
+            B.run_dir_from(self.Args())
+
+    def test_run_dir_from_refuses_a_symlinked_run_inside_the_arena(self):
+        proj, run = self.seeded("s4")
+        link = os.path.join(proj, ".arena", "run-link")
+        os.symlink(run, link)
+        write(os.path.join(proj, ".arena", "LATEST"), link + "\n")
+        self.cwd(proj)
+        with self.assertRaises(B.ArenaError):
+            B.run_dir_from(self.Args())
+
+    def test_run_dir_from_returns_the_resolved_realpath(self):
+        proj, run = self.seeded("s5")
+        self.cwd(proj)
+        self.assertEqual(B.run_dir_from(self.Args()), os.path.realpath(run))
+
+    def test_winner_without_dir_refuses_a_forged_latest(self):
+        proj, run = self.seeded("s6")
+        latest = os.path.join(proj, ".arena", "LATEST")
+
+        def forge(text):
+            if os.path.islink(latest):        # never write through a planted link
+                os.remove(latest)
+            write(latest, text + "\n")
+
+        forgeries = []
+        # LATEST itself as a symlink
+        os.remove(latest)
+        os.symlink(os.path.join(run, "arena.json"), latest)
+        forgeries.append("symlinked latest")
+        # LATEST naming .arena itself
+        forge(os.path.join(proj, ".arena"))
+        forgeries.append("latest names .arena")
+        # LATEST naming a run outside .arena
+        forge(self.tmp)
+        forgeries.append("latest names a run outside")
+        # LATEST naming a symlink inside .arena that points at the real run
+        link = os.path.join(proj, ".arena", "run-link")
+        os.symlink(run, link)
+        forge(link)
+        forgeries.append("latest names a symlinked run")
+        for what in forgeries:
+            r = subprocess.run([sys.executable, BRACKET, "winner"], capture_output=True,
+                               text=True, cwd=proj, env=dict(os.environ, AUXLY_ARENA_CHILD=""))
+            self.assertEqual(r.returncode, 2, "%s: %s%s" % (what, r.stdout, r.stderr))
+        # and the honest pointer still works without --dir: it reads the real
+        # run's state and reports no winner yet (rc 1), not a refusal (rc 2)
+        forge(run)
+        r = subprocess.run([sys.executable, BRACKET, "winner"], capture_output=True,
+                           text=True, cwd=proj, env=dict(os.environ, AUXLY_ARENA_CHILD=""))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no winner yet", r.stdout + r.stderr)
+
+
 class EliminatedCounts(TempDir):
     """Eliminated counts reflect who is actually out: a both-sides forfeit is
     2 eliminated, and status_rows agrees with the status totals."""

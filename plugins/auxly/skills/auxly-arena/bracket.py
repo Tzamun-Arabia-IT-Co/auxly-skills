@@ -667,8 +667,7 @@ def collect_rows(state, set_aside=True):
         path = final_out(d)
         if not _has_output(d, path):
             return [{"id": "final", "what": "missing", "note": "", "path": path}]
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            v = extract_json(fh.read())
+        v = extract_json(read_output(d, path, errors="replace"))
         try:
             if isinstance(v, dict) and isinstance(v.get("scores"), dict):
                 v = dict(v, scores={str(k).strip().lower(): s for k, s in v["scores"].items()})
@@ -710,8 +709,7 @@ def collect_rows(state, set_aside=True):
         if not _has_output(d, path):
             rows.append({"id": m["id"], "what": "missing", "note": "", "path": path})
             continue
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            v = extract_json(fh.read())
+        v = extract_json(read_output(d, path, errors="replace"))
         try:
             winner, totals, note = decide(v, m["a"], m["b"])
         except ArenaError as e:
@@ -824,8 +822,7 @@ def read_task(state):
     path = os.path.join(state["dir"], "task.md")
     if not real_output(state["dir"], path):
         raise ArenaError("refusing to read %s: it is not a real file inside the run dir" % path)
-    with open(path, encoding="utf-8") as fh:
-        return fh.read().rstrip("\n")
+    return read_output(state["dir"], path).rstrip("\n")
 
 
 def _card_values(card):
@@ -908,8 +905,7 @@ def write_prompts(state, phase):
             if not real_output(state["dir"], src):
                 raise ArenaError("refusing to copy %s: it is not a real file inside "
                                  "the run dir" % src)
-            with open(src, encoding="utf-8", errors="replace") as fh:
-                body = fh.read()
+            body = read_output(state["dir"], src, errors="replace")
             atomic_write(safe_target(state["dir"],
                                      os.path.join(state["dir"], "final", label + ".md")), body)
     return jobs
@@ -965,11 +961,39 @@ def plan_totals(n, wave=DEFAULT_WAVE):
 def run_dir_from(args):
     if getattr(args, "dir", None):
         return os.path.abspath(args.dir)
+    return resolve_latest()
+
+
+def resolve_latest():
+    """The one strict LATEST resolver (the same rule arena_run.find_run
+    applies). LATEST is engine-editable: it must be a lone regular file (a
+    symlink, or any other kind, is refused), it is opened O_NOFOLLOW, and it
+    may name only a real directory strictly inside .arena -- never .arena
+    itself, never a symlink -- so a forged or repointed pointer can never send
+    a command into a directory somewhere else. Returns the resolved realpath,
+    never the raw string."""
     latest = os.path.join(ROOT, LATEST)
-    if os.path.isfile(latest):
-        with open(latest, encoding="utf-8") as fh:
-            return fh.read().strip()
-    raise ArenaError("no arena here. Run init first, or pass --dir")
+    arena_real = os.path.realpath(ROOT)
+    try:
+        st = os.lstat(latest)
+    except OSError:
+        raise ArenaError("no arena here. Run init first, or pass --dir")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ArenaError("%s is not a lone regular file; refusing to follow it" % latest)
+    try:
+        fd = os.open(latest, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            d = fh.read().strip()
+    except OSError as e:
+        raise ArenaError("%s is not a lone regular file; refusing to follow it (%s)"
+                         % (latest, e))
+    if os.path.islink(d):
+        raise ArenaError("%s names %s, itself a symlink; refusing to run there" % (latest, d))
+    run_real = os.path.realpath(d)
+    if not run_real.startswith(arena_real + os.sep):
+        raise ArenaError("%s names %s, outside %s or %s itself; refusing to run there"
+                         % (latest, d, ROOT, ROOT))
+    return run_real
 
 
 def load_state(args):
@@ -977,8 +1001,9 @@ def load_state(args):
     path = os.path.join(d, STATE_FILE)
     if not os.path.isfile(path):
         raise ArenaError("no %s in %s" % (STATE_FILE, d))
-    with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
+    # a control file, but a run-dir file all the same: read_output refuses a
+    # planted symlink or hard link instead of following it
+    return json.loads(read_output(d, path))
 
 
 # ---------------------------------------------------------------- safe writes
@@ -1059,6 +1084,37 @@ def real_output(run_dir, path):
 
 def _has_output(run_dir, path):
     return real_output(run_dir, path)
+
+
+def read_output(run_dir, path, errors="strict"):
+    """Read a run-dir file that any engine may have swapped: open it O_NOFOLLOW
+    (the kernel refuses a planted symlink outright), then accept the open fd
+    only when fstat says it is a lone regular file (st_nlink == 1, so a planted
+    hard link counts out) and the path resolves inside the run dir. Every read
+    of a run-dir file after any engine may have run goes through this;
+    real_output alone cannot close the check-then-open race."""
+    run = os.path.realpath(run_dir)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:               # O_NOFOLLOW: a planted symlink is ELOOP
+        raise ArenaError("refusing to read %s: %s" % (path, e))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ArenaError("refusing to read %s: it is not a lone regular file "
+                             "(a hard link is planted there)" % path)
+        real = os.path.realpath(path)
+        if not (real == run or real.startswith(run + os.sep)):
+            raise ArenaError("refusing to read %s: it resolves outside the run dir %s"
+                             % (path, run_dir))
+        with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
+            return fh.read()
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def save_state(state):
