@@ -26,6 +26,13 @@ Env knobs:
                       the containment check
   FAKE_HANG_ENGINE=X  write partial outputs, then hang, when this engine's --name is X
   FAKE_BAD_VERDICT=1  the first judge/final call per job writes an unusable verdict
+  FAKE_LIMIT_ENGINE=X always print a "429 Too Many Requests" failure line when
+                      this engine's --name is X (the runner's local triage must
+                      read it as a rate limit and skip the same-engine retry)
+  FAKE_EDIT_META=1    also append a line to the runner's arena-run.json in the
+                      cwd (the run dir): control-file tampering the runner must
+                      detect and refuse
+  FAKE_EDIT_STATE=1   also append a line to the runner's arena.json in the cwd
 
 Standard library only.
 """
@@ -127,6 +134,15 @@ def main():
     if os.environ.get("FAKE_FAIL_ENGINE") and os.environ["FAKE_FAIL_ENGINE"] == name:
         print("fake_engine %s: always-fail engine" % name)
         sys.exit(1)
+    if os.environ.get("FAKE_LIMIT_ENGINE") and os.environ["FAKE_LIMIT_ENGINE"] == name:
+        print("fake_engine %s: failed: 429 Too Many Requests, slow down" % name)
+        sys.exit(1)
+    if os.environ.get("FAKE_EDIT_META") == "1":
+        with open("arena-run.json", "a", encoding="utf-8") as fh:
+            fh.write("tampered by %s\n" % job)
+    if os.environ.get("FAKE_EDIT_STATE") == "1":
+        with open("arena.json", "a", encoding="utf-8") as fh:
+            fh.write("tampered by %s\n" % job)
     role = detect_role(brief)
     outs = []
     if role == "competitor":

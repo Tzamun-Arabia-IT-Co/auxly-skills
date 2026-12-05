@@ -14,7 +14,8 @@ prints one summary line at the end.
     arena_run.py size [--data public|customer|region] [--no-jev] "<task text>"
 
 Engine roster: $AUXLY_ARENA_ENGINES (a JSON file), else
-~/.config/auxly-arena/engines.json, else generic CLIs auto-detected on PATH.
+~/.config/auxly-arena/engines.json, else generic CLIs auto-detected on PATH
+(claude only; the rest only when AUXLY_ARENA_ALLOW_UNSANDBOXED=1 is set).
 See engines.example.json for the schema.
 
 Every engine process runs in the arena run directory with AUXLY_ARENA_CHILD=1
@@ -29,6 +30,7 @@ there. An empty file is never a result, so nothing changes for the bracket.
 Python 3.9+, standard library only.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -62,7 +64,11 @@ BRIEF_LINE = "Read %s and follow it exactly. It is your whole brief."
 # runner (reused ideas, no import). {prompt} is the one-line instruction.
 # An arena job only reads its brief and writes its outputs in the run dir, so
 # each CLI gets the least privilege it supports; only entries with a verified
-# restriction flag are narrowed.
+# restriction flag are narrowed. Only the claude template is sandboxed to file
+# tools, so it is the only one auto-detected by default; the rest skip the
+# CLI's approval prompts and are auto-detected only when the user opts in via
+# AUXLY_ARENA_ALLOW_UNSANDBOXED=1 (a roster file is the explicit way instead).
+UNSANDBOXED_ENV = "AUXLY_ARENA_ALLOW_UNSANDBOXED"
 DETECT = (
     ("claude", ["claude", "-p", "{prompt}", "--tools", "Read,Write,Edit,Glob,Grep",
                 "--permission-mode", "acceptEdits"]),
@@ -73,13 +79,11 @@ DETECT = (
     ("kimi", ["kimi", "--yolo", "-p", "{prompt}"]),
     ("qwen", ["qwen", "-y", "-p", "{prompt}"]),
 )
+# Local failure triage: an engine log tail may contain tokens, so it is
+# classified on the machine and never sent to jev or anywhere else.
+LIMIT_PATTERNS = ("rate limit", "usage limit", "quota", "429",
+                  "too many requests", "resource exhausted")
 QUALIFIER_QUESTION = "Is this solution empty, off-topic, or clearly not an answer to the task?"
-TRIAGE_OPTIONS = {
-    "done": "the engine finished but wrote nothing usable",
-    "failed": "the engine crashed or errored",
-    "limit": "a rate or usage limit stopped it",
-    "stuck": "it hung or repeated itself until it was killed",
-}
 
 
 class ArenaRunError(Exception):
@@ -161,15 +165,31 @@ def load_roster():
             "judges": [str(j) for j in (data.get("judges") or [])],
             "final": data.get("final"),
             "max_parallel": max(1, mp),
+            "auto_unsandboxed": [],
         }
     engines = {}
+    allow = os.environ.get(UNSANDBOXED_ENV) == "1"
     for name, cmd in DETECT:
+        if name != "claude" and not allow:
+            continue
         exe = _expand(cmd[0])
         found = os.path.isfile(exe) if os.path.isabs(exe) else shutil.which(exe)
         if found:
             engines[name] = norm_engine(name, {"cmd": cmd, "data": ["public"]})
     return {"engines": engines, "judges": [], "final": None,
-            "max_parallel": DEFAULT_MAX_PARALLEL}
+            "max_parallel": DEFAULT_MAX_PARALLEL,
+            "auto_unsandboxed": sorted(n for n in engines if n != "claude")}
+
+
+def warn_unsandboxed(roster):
+    """One warning line naming the auto-detected engines whose templates skip
+    approval prompts. They are on the list only because the user set
+    AUXLY_ARENA_ALLOW_UNSANDBOXED=1; a roster file is the explicit way instead."""
+    names = roster.get("auto_unsandboxed") or []
+    if names:
+        print("warning: unsandboxed auto-detected engines (their templates skip approval "
+              "prompts; set via %s=1): %s" % (UNSANDBOXED_ENV, ", ".join(names)),
+              file=sys.stderr, flush=True)
 
 
 def resolves(eng):
@@ -355,6 +375,35 @@ def save_writers(run_dir, writers):
         fh.write("\n")
 
 
+# ------------------------------------------------------- control file hashes
+# Engines run inside the run dir and could edit the runner's control files.
+# The runner records the SHA-256 it last wrote (arena-run.json, writers.json)
+# or bracket.py last wrote for it (arena.json, after the runner's bracket call)
+# and stops, without repairing, when a phase ends and a hash no longer matches.
+
+CONTROLS = ("arena.json", "writers.json", META_FILE)
+
+
+def file_hash(path):
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def snap_controls(run_dir, hashes):
+    for name in CONTROLS:
+        hashes[name] = file_hash(os.path.join(run_dir, name))
+
+
+def check_controls(run_dir, hashes):
+    for name in CONTROLS:
+        if name in hashes and file_hash(os.path.join(run_dir, name)) != hashes[name]:
+            raise ArenaRunError("control file changed by an engine: %s in %s; "
+                                "stopping, not repairing" % (name, run_dir))
+
+
 # ---------------------------------------------------------------- jev
 
 def jev_raw(run_dir, state, args):
@@ -448,6 +497,15 @@ def jev_ready(meta):
 
 # ---------------------------------------------------------------- engines
 
+def inside_run(run_dir, path):
+    """True when path resolves inside the run dir. Job output paths come out of
+    the state the engines can edit, so the runner refuses, never writes, when
+    one resolves (through a symlink anywhere on it) outside the run dir."""
+    run = os.path.realpath(run_dir)
+    p = os.path.realpath(path)
+    return p == run or p.startswith(run + os.sep)
+
+
 def build_cmd(eng, brief_path):
     line = BRIEF_LINE % brief_path
     filled = [_expand(x).replace("{prompt}", line).replace("{brief}", brief_path)
@@ -469,9 +527,16 @@ class Attempt:
         self.log = os.path.join(run_dir, "logs", "%s.%s.%d.log" % (job["id"], eng["name"], n))
 
     def run(self, env_base):
+        os.makedirs(os.path.dirname(self.log), exist_ok=True)
+        bad = [p for p in self.job["outputs"] if not inside_run(self.run_dir, p)]
+        if bad:
+            # Refuse before pre-creating, truncating or deleting anything.
+            with open(self.log, "w", encoding="utf-8") as lh:
+                lh.write("arena_run: job %s refused: output(s) outside the run dir: %s\n"
+                         % (self.job["id"], ", ".join(bad)))
+            return False, False
         for p in self.job["outputs"]:
             os.makedirs(os.path.dirname(p), exist_ok=True)
-        os.makedirs(os.path.dirname(self.log), exist_ok=True)
         eng = self.eng
         env = dict(env_base)
         pre = {}                                   # outputs a previous attempt left behind
@@ -533,16 +598,17 @@ class Attempt:
         return ok, timed_out
 
     def triage(self):
-        """Why did this attempt fail? 'limit' skips the retry on the same engine."""
+        """Why did this attempt fail? 'limit' skips the retry on the same engine.
+        Local rules only: the log tail may contain tokens, so it never goes to
+        jev or anywhere else."""
         try:
             with open(self.log, encoding="utf-8", errors="replace") as fh:
                 fh.seek(max(0, os.path.getsize(self.log) - 4000))
                 tail = fh.read()[-4000:]
         except OSError:
             tail = ""
-        key, conf = jev_choice(tail, "An arena job's engine process failed. What happened?",
-                               TRIAGE_OPTIONS, run_dir=self.run_dir)
-        return key if key in TRIAGE_OPTIONS and conf >= 0.6 else "failed"
+        low = tail.lower()
+        return "limit" if any(p in low for p in LIMIT_PATTERNS) else "failed"
 
 
 def attempt_plan(job, engines, data, used=None, rejected=None, judges=None):
@@ -646,7 +712,6 @@ def execute(root, run_dir, jobs, meta, stats, writers=None):
         writers = {}
     env_base = dict(os.environ, AUXLY_ARENA_CHILD="1", DELEGATE_CHILD="1")
     sems = {}
-    use_jev = jev_ready(meta)
     no_output = []
     lock = threading.Lock()
     state = load_state(run_dir)
@@ -654,6 +719,10 @@ def execute(root, run_dir, jobs, meta, stats, writers=None):
     fams = family_map(state, meta.get("roster"))
 
     def work(job):
+        outside = [p for p in job["outputs"] if not inside_run(run_dir, p)]
+        if outside:
+            raise ArenaRunError("job %s refused: output(s) outside the run dir: %s"
+                                % (job["id"], ", ".join(outside)))
         comp = conflict_families(job, state, sides, writers, fams)
         rejected = {family_of(fams, writers[p]) for p in job["outputs"] if p in writers}
         role, pool = role_pool(job, engines, judges)
@@ -696,7 +765,7 @@ def execute(root, run_dir, jobs, meta, stats, writers=None):
             with lock:
                 stats["failed"] += 1
                 stats["per_engine"][name]["failed"] += 1
-            why = att.triage() if use_jev else "failed"
+            why = att.triage()
             print("  FAIL %-24s on %s%s (%s)" % (job["id"], name,
                   ", timed out" if timed_out else "", why), flush=True)
             if i < len(plan) and plan[i] == name and why == "limit":
@@ -787,7 +856,7 @@ def phase_jobs(root, phase):
     return [j for j in jobs if not j["done"]]
 
 
-def qualifier(root, run_dir, meta):
+def qualifier(root, run_dir, meta, hashes=None):
     """After spawn: ask jev whether a solution is not an answer at all."""
     if not jev_ready(meta):
         return
@@ -804,6 +873,8 @@ def qualifier(root, run_dir, meta):
         if prob is None or prob < 0.85:
             continue
         r = bracket(root, "disqualify", aid, "--reason", "qualifier")
+        if hashes is not None:
+            hashes["arena.json"] = file_hash(os.path.join(run_dir, "arena.json"))
         if r.returncode == 0:
             print("disqualified %s: qualifier (%.2f)" % (aid, prob), flush=True)
         else:
@@ -819,6 +890,9 @@ def quarantine(run_dir, paths):
     for p in paths:
         if not os.path.isfile(p):
             continue
+        if not inside_run(run_dir, p):
+            raise ArenaRunError("refusing to quarantine %s: it resolves outside the "
+                                "run dir" % p)
         os.makedirs(dst_dir, exist_ok=True)
         base = os.path.basename(p)
         n = 1
@@ -830,7 +904,8 @@ def quarantine(run_dir, paths):
     return moved
 
 
-def run_phase(root, phase, meta, stats, found, engine_override=None, writers=None):
+def run_phase(root, phase, meta, stats, found, engine_override=None, writers=None,
+              hashes=None):
     run_dir = find_run(root)
     jobs = phase_jobs(root, phase)
     if not jobs:
@@ -840,15 +915,23 @@ def run_phase(root, phase, meta, stats, found, engine_override=None, writers=Non
             if j["id"] in engine_override:
                 j["engine"] = engine_override[j["id"]]
     print("%s: %d job(s) to run" % (phase, len(jobs)), flush=True)
+    if hashes is not None:
+        # baseline: the arena.json the runner's own bracket.py call just produced
+        hashes["arena.json"] = file_hash(os.path.join(run_dir, "arena.json"))
     before, _ = snapshot(root)
     try:
         no_output = execute(root, run_dir, jobs, meta, stats, writers=writers)
         if phase == "spawn":
-            qualifier(root, run_dir, meta)
+            qualifier(root, run_dir, meta, hashes=hashes)
     finally:
         check_containment(root, run_dir, before, phase, found)
+        if hashes is not None:
+            # before saving writers: a mismatch stops the run, nothing is repaired
+            check_controls(run_dir, hashes)
         if writers is not None:
             save_writers(run_dir, writers)         # resume must keep the writers
+            if hashes is not None:
+                hashes["writers.json"] = file_hash(os.path.join(run_dir, "writers.json"))
     return no_output
 
 
@@ -856,6 +939,7 @@ def run_phase(root, phase, meta, stats, found, engine_override=None, writers=Non
 
 def cmd_engines(args):
     roster = load_roster()
+    warn_unsandboxed(roster)
     engines = usable_engines(roster, args.data)
     names = list(engines)
     if args.json:
@@ -875,6 +959,7 @@ def cmd_start(args):
         raise ArenaRunError("pass --agents or --quick, not both")
     root = os.getcwd()
     roster = load_roster()
+    warn_unsandboxed(roster)
     engines = usable_engines(roster, args.data)
     if args.engines:
         picked = [p.strip() for p in args.engines.split(",") if p.strip()]
@@ -973,11 +1058,14 @@ def auto_loop(root, meta):
     no_output = []
     writers = load_writers(run_dir)   # output path -> engine that wrote it
     repairs = {}                      # verdict path -> repair rounds done on it
+    hashes = {}                       # control file -> SHA-256 the runner last saw
+    snap_controls(run_dir, hashes)
     for _ in range(500):
         js = json.loads(bracket_ok(root, "next", "--json"))
         step = js["step"]
         if step == "run":
-            no_output += run_phase(root, js["phase"], meta, stats, found, writers=writers)
+            no_output += run_phase(root, js["phase"], meta, stats, found, writers=writers,
+                                   hashes=hashes)
         elif step == "collect":
             r = bracket(root, "collect", "--json")
             if r.returncode not in (0, 1):
@@ -1040,7 +1128,8 @@ def auto_loop(root, meta):
                       % (", ".join(sorted(override)),
                          ", ".join(sorted({override[k] for k in override}))), flush=True)
             no_output += run_phase(root, js2["phase"], meta, stats, found,
-                                   engine_override=override, writers=writers)
+                                   engine_override=override, writers=writers,
+                                   hashes=hashes)
         elif step == "advance":
             rnd = js["round"]
             print(bracket_ok(root, "advance"), end="")

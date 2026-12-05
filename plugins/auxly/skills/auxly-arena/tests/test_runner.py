@@ -1108,6 +1108,52 @@ class JudgePlacement2(unittest.TestCase):
         self.assertEqual(plan[3], "e3", "a competitor's engine stays last")
 
 
+class ExampleRoster(unittest.TestCase):
+    """The shipped engines.example.json must not pre-authorize hosted CLIs for
+    private data: known public CLIs stay public-only, and the only entry that
+    may carry customer data is a clearly named placeholder for an in-house model."""
+
+    PUBLIC_CLIS = {"claude", "codex", "gemini", "agy", "kimi", "qwen", "opencode"}
+    PATH = os.path.join(SKILL, "engines.example.json")
+
+    def load_example(self):
+        old = os.environ.get("AUXLY_ARENA_ENGINES")
+        os.environ["AUXLY_ARENA_ENGINES"] = self.PATH
+        try:
+            return arena_run.load_roster()
+        finally:
+            if old is None:
+                os.environ.pop("AUXLY_ARENA_ENGINES", None)
+            else:
+                os.environ["AUXLY_ARENA_ENGINES"] = old
+
+    def test_known_public_clis_carry_only_the_public_data_class(self):
+        roster = self.load_example()
+        for name, eng in roster["engines"].items():
+            if name in self.PUBLIC_CLIS or eng["cmd"][0] in self.PUBLIC_CLIS:
+                self.assertEqual(eng["data"], ["public"],
+                                 "hosted CLI '%s' must not pre-authorize private data" % name)
+
+    def test_customer_data_has_one_clear_in_house_placeholder(self):
+        with open(self.PATH, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        placeholders = {n: raw for n, raw in (doc.get("engines") or {}).items()
+                        if not n.startswith("_")
+                        and "customer" in (raw.get("data") or [])}
+        self.assertEqual(len(placeholders), 1,
+                         "exactly one entry may carry the customer data class")
+        name, raw = next(iter(placeholders.items()))
+        self.assertNotIn(name, self.PUBLIC_CLIS, "the placeholder is not a hosted CLI")
+        self.assertEqual(raw["cmd"][0], "your-in-house-model-cli",
+                         "the cmd is a placeholder, not a real hosted CLI")
+        note = raw.get("_note", "") + " " + doc.get("_comment", "")
+        self.assertIn("self-hosted", note)
+        self.assertIn("customer", note)
+        self.assertIn("region", note)
+        roster = self.load_example()
+        self.assertIn(name, roster["engines"], "the placeholder still loads")
+
+
 class RosterFamily(unittest.TestCase):
     """The optional per-engine family: defaults to the name, must be a string,
     a bad one skips the engine with a warning."""
@@ -1418,6 +1464,37 @@ class PrecreatedOutputs(unittest.TestCase):
                          "the empty file the attempt pre-created is not left behind")
 
 
+class Triage(unittest.TestCase):
+    """Failure triage is local rule matching on the log tail: 'limit' only for
+    rate/usage-limit patterns, never jev, never the raw log anywhere."""
+
+    def classify(self, body):
+        tmp = tempfile.mkdtemp(prefix="arena-triage-")
+        try:
+            eng = arena_run.norm_engine("e", {"cmd": fake_cmd("e")})
+            job = {"id": "j", "outputs": [], "prompt": "brief"}
+            att = arena_run.Attempt(tmp, job, eng, 1, threading.Semaphore(1))
+            os.makedirs(os.path.dirname(att.log), exist_ok=True)
+            with open(att.log, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            return att.triage()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_rate_limit_patterns_classify_as_limit(self):
+        for tail in ("Error: 429 Too Many Requests\n",
+                     "you have hit your usage limit for today\n",
+                     "RATE LIMIT exceeded, retry later\n",
+                     "quota exhausted for project\n",
+                     "829: Resource Exhausted\n"):
+            self.assertEqual(self.classify(tail), "limit", tail)
+
+    def test_anything_else_is_failed(self):
+        for tail in ("", "Traceback: boom\n", "connection reset by peer\n",
+                     "fake_engine: always-fail engine\n"):
+            self.assertEqual(self.classify(tail), "failed", tail)
+
+
 class RestrictedEngine(TempProject):
     """A CLI restricted to file tools hangs when its Write tool has to CREATE a
     file: it waits for an approval nobody can give. Pre-creating the outputs
@@ -1444,6 +1521,192 @@ class RestrictedEngine(TempProject):
         self.assertTrue(os.path.isfile(verdict), "the final check wrote its verdict")
         with open(verdict, encoding="utf-8") as fh:
             self.assertIn("winner", json.load(fh))
+
+
+class AutoDetect(TempProject):
+    """PATH scan: only the claude template by default; the other CLIs only when
+    AUXLY_ARENA_ALLOW_UNSANDBOXED=1, with one warning naming them. A roster
+    file configures any engine explicitly, no env needed."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.tmp, "detected")
+        os.makedirs(self.bin, exist_ok=True)
+        for cli in ("claude", "codex"):
+            exe = os.path.join(self.bin, cli)
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(exe, 0o755)
+
+    def engines_cmd(self, **extra):
+        e = self.env(**extra)
+        if "AUXLY_ARENA_ENGINES" not in extra:
+            e.pop("AUXLY_ARENA_ENGINES", None)
+        e["HOME"] = self.tmp
+        e["PATH"] = self.bin + os.pathsep + self.nopath
+        return subprocess.run([sys.executable, ARENA_RUN, "engines", "--json"],
+                              capture_output=True, text=True, cwd=self.proj,
+                              env=e, timeout=60)
+
+    def test_default_auto_detects_only_claude(self):
+        r = self.engines_cmd()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["claude"],
+                         "only the file-tools-only template is auto-detected by default")
+        self.assertNotIn("unsandboxed", r.stderr)
+
+    def test_opt_in_detects_the_rest_with_one_warning(self):
+        r = self.engines_cmd(AUXLY_ARENA_ALLOW_UNSANDBOXED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["claude", "codex"])
+        self.assertIn("unsandboxed", r.stderr)
+        self.assertIn("codex", r.stderr, "the warning names the unsandboxed engines")
+        self.assertEqual(r.stderr.count("unsandboxed"), 1, "one warning line")
+        # start prints the same warning before running anything
+        e = self.env(AUXLY_ARENA_ALLOW_UNSANDBOXED="1")
+        e.pop("AUXLY_ARENA_ENGINES", None)
+        e["HOME"] = self.tmp
+        e["PATH"] = self.bin + os.pathsep + self.nopath
+        r = subprocess.run([sys.executable, ARENA_RUN, "start", "--task-file", self.task,
+                            "--agents", "2", "--seed", "1"],
+                           capture_output=True, text=True, cwd=self.proj, env=e, timeout=600)
+        self.assertIn("unsandboxed", r.stderr, "start warns too")
+
+    def test_roster_file_needs_no_opt_in(self):
+        make_roster(os.path.join(self.tmp, "engines.json"), names=("codex", "e2"))
+        r = self.engines_cmd(AUXLY_ARENA_ENGINES=os.path.join(self.tmp, "engines.json"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["engines"], ["codex", "e2"],
+                         "a roster file is the explicit way to configure any engine")
+        self.assertNotIn("unsandboxed", r.stderr)
+
+
+class PathGuards(unittest.TestCase):
+    """Job output paths come out of engine-editable state, so the runner never
+    touches one that resolves outside the run dir, and quarantines nothing
+    from outside either."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-guard-")          # the run dir
+        self.out = tempfile.mkdtemp(prefix="arena-guard-out-")      # outside it
+        self.outside = os.path.join(self.out, "kept.txt")
+        with open(self.outside, "w", encoding="utf-8") as fh:
+            fh.write("sentinel\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def sentinel_intact(self):
+        with open(self.outside, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_attempt_refuses_an_output_symlinked_outside(self):
+        target = os.path.join(self.tmp, "r0", "a001.md")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.symlink(self.outside, target)
+        eng = arena_run.norm_engine("e", {"cmd": fake_cmd("e")})
+        job = {"id": "a001.spawn", "outputs": [target], "prompt": "brief"}
+        att = arena_run.Attempt(self.tmp, job, eng, 1, threading.Semaphore(1))
+        ok, timed_out = att.run(dict(os.environ))
+        self.assertFalse(ok)
+        self.assertFalse(timed_out)
+        self.assertEqual(self.sentinel_intact(), "sentinel\n",
+                         "nothing was written through the symlink")
+        with open(att.log, encoding="utf-8") as fh:
+            self.assertIn("outside the run dir", fh.read())
+
+    def test_quarantine_refuses_a_verdict_outside(self):
+        victim = os.path.join(self.tmp, "r1", "m.verdict.json")
+        os.makedirs(os.path.dirname(victim), exist_ok=True)
+        os.symlink(self.outside, victim)
+        with self.assertRaises(arena_run.ArenaRunError) as ctx:
+            arena_run.quarantine(self.tmp, [victim])
+        self.assertIn("outside the run dir", str(ctx.exception))
+        self.assertEqual(self.sentinel_intact(), "sentinel\n")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "rejected")))
+
+
+class OutsideOutput(TempProject):
+    """End to end: a declared output that resolves outside the run dir refuses
+    the job and the run, and the outside file is never touched."""
+
+    def test_declared_output_outside_the_run_dir_is_refused(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2",
+                         "--judge-engines", "e1,e2", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        outside = os.path.join(self.tmp, "elsewhere.md")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("")                              # empty: the job is not done
+        aid = sorted(self.state()["agents"])[0]
+        target = self.state()["agents"][aid]["solution"]
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.symlink(outside, target)
+        with open(os.path.join(self.run_dir(), "arena-run.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e2", "e3"]}, fh, indent=1)
+        r = self.arena("run", "spawn")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("outside the run dir", r.stderr)
+        self.assertEqual(os.path.getsize(outside), 0,
+                         "the outside file was never written")
+
+
+class LimitTriage(TempProject):
+    """Failure triage is local: a '429 Too Many Requests' log tail classifies
+    the attempt as a limit and skips the same-engine retry, and the log tail is
+    never sent to jev."""
+
+    def setUp(self):
+        super().setUp()
+        self.jevbin = os.path.join(self.tmp, "jevbin4")
+        os.makedirs(self.jevbin, exist_ok=True)
+        self.statecopy = os.path.join(self.tmp, "jev-state-copy.txt")
+        jev = os.path.join(self.jevbin, "jev")
+        with open(jev, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     "[ \"$1\" = \"--state-file\" ] && "
+                     "while IFS= read -r x || [ -n \"$x\" ]; do "
+                     "printf '%s\\n' \"$x\" >> \"$FAKE_JEV_STATE\"; done < \"$2\"\n"
+                     "exit 0\n")
+        os.chmod(jev, 0o755)
+
+    def test_limit_log_skips_retry_and_never_reaches_jev(self):
+        r = self.arena("start", "--task-file", self.task, "--agents", "2", "--seed", "1",
+                       FAKE_LIMIT_ENGINE="e1",
+                       FAKE_JEV_STATE=self.statecopy,
+                       PATH=self.jevbin + os.pathsep + self.nopath)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        logs = os.listdir(os.path.join(self.run_dir(), "logs"))
+        self.assertTrue([f for f in logs if f.endswith(".e1.1.log")], "e1 was tried")
+        self.assertFalse([f for f in logs if ".e1.2." in f],
+                         "a rate-limited engine gets no same-engine retry: %s" % logs)
+        with open(self.statecopy, encoding="utf-8") as fh:
+            state = fh.read()
+        self.assertNotIn("429", state, "the log tail never went to jev")
+        self.assertNotIn("Too Many Requests", state)
+        self.assertTrue(self.state()["champion"], "the run fell back and finished")
+
+
+class ControlTamper(TempProject):
+    """Engines run inside the run dir; if one edits a runner control file, auto
+    stops with a clear error and repairs nothing."""
+
+    def tamper_case(self, knob, control):
+        r = self.arena("start", "--task-file", self.task, "--agents", "2", "--seed", "1",
+                       **{knob: "1"})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("control file changed by an engine", r.stderr)
+        with open(os.path.join(self.run_dir(), control), encoding="utf-8") as fh:
+            self.assertIn("tampered by", fh.read(), "the runner must not repair the file")
+
+    def test_engine_editing_arena_run_json_stops_auto(self):
+        self.tamper_case("FAKE_EDIT_META", "arena-run.json")
+
+    def test_engine_editing_arena_json_stops_auto(self):
+        self.tamper_case("FAKE_EDIT_STATE", "arena.json")
 
 
 class KilledRunResume(TempProject):

@@ -1,6 +1,6 @@
 {
   "_comment": "Copy to ~/.config/auxly-arena/engines.json (or point AUXLY_ARENA_ENGINES at it) and edit. Keys starting with _ are comments and are ignored. {prompt} in a cmd is replaced by the one-line instruction ('Read <brief> and follow it exactly. It is your whole brief.'); {brief} by the brief path. A leading ~ and $HOME are expanded in every cmd element. data: which run data classes this engine may see (public / customer / region); an engine only runs jobs for a class listed here. roles: which job kinds it may take (competitor covers attacker and defender jobs too). family: optional model family name (default: the engine's own name); two engine names can run one model family (e.g. two Gemini models behind one CLI), and a judge never shares a family with a competitor it judges - set the same family on both. quota_match: an optional regex against one ai-spend row; if that row shows 98% or more the engine is skipped for that start.",
-  "_note": "Engines should get only the tools they need: an arena job just reads its brief and writes its output files in the run dir, so wherever the CLI supports tool restriction (claude's --tools), limit it to file tools.",
+  "_note": "Engines should get only the tools they need: an arena job just reads its brief and writes its output files in the run dir, so wherever the CLI supports tool restriction (claude's --tools), limit it to file tools. The templates for codex, gemini, agy, kimi and qwen also skip the CLI's approval prompts, so PATH auto-detect (running with no roster file) only ever picks claude; the others are auto-detected only when env AUXLY_ARENA_ALLOW_UNSANDBOXED=1 is set, and engines/start print one warning naming them as unsandboxed. A roster file like this one is the explicit way to configure any engine, with no env needed.",
   "engines": {
     "claude": {
       "cmd": ["claude", "-p", "{prompt}", "--tools", "Read,Write,Edit,Glob,Grep",
@@ -43,7 +43,7 @@
       "cmd": ["kimi", "--yolo", "-p", "{prompt}"],
       "max_parallel": 2,
       "timeout_min": 20,
-      "data": ["public", "customer"],
+      "data": ["public"],
       "roles": ["competitor", "judge", "final"]
     },
     "qwen": {
@@ -54,6 +54,14 @@
       "roles": ["competitor", "judge", "final"],
       "quota_match": "qwen",
       "enabled": true
+    },
+    "in-house-customer": {
+      "_note": "Placeholder, not a real CLI: replace cmd with your own self-hosted or contractually cleared model CLI before use. Only such a model may get the customer or region data class; every hosted CLI above must stay public-only.",
+      "cmd": ["your-in-house-model-cli", "{prompt}"],
+      "max_parallel": 2,
+      "timeout_min": 20,
+      "data": ["customer"],
+      "roles": ["competitor", "judge", "final"]
     }
   },
   "judges": ["claude", "codex", "gemini"],

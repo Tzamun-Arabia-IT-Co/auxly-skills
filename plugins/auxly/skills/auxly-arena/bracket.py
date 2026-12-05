@@ -346,8 +346,9 @@ def pair_round(state, rnd, alive):
     rng.shuffle(pool)
     bye = None
     if len(pool) % 2:
-        fewest = min(agents[a]["byes"] for a in pool)
-        bye = next(a for a in pool if agents[a]["byes"] == fewest)
+        clean = [a for a in pool if a not in disqualified_set(state)] or pool
+        fewest = min(agents[a]["byes"] for a in clean)
+        bye = next(a for a in clean if agents[a]["byes"] == fewest)
         pool.remove(bye)
     width = max(2, len(str(len(pool) // 2)))
     cross_engines = rnd == 1 and len(state.get("engines") or []) >= 2
@@ -500,7 +501,12 @@ def record(state, mid, winner, reason=None, survived=None, scores=None, source="
 
 def advance(state):
     """Close the current round: eliminate every loser, carry the winners' revised
-    solutions forward, give the bye its free pass, and open the next round."""
+    solutions forward, give the bye its free pass, and open the next round.
+
+    A disqualified competitor never goes on. When both sides of a match are
+    disqualified the forfeit names a winner nobody can be, so both are out in the
+    round they forfeited and the next round is paired from the survivors that are
+    still eligible."""
     rd = current_round(state)
     if rd is None:
         raise ArenaError("no round is open" + (" (the arena has a champion)" if state["champion"] else ""))
@@ -508,20 +514,39 @@ def advance(state):
     if unrecorded:
         raise ArenaError("round %d has %d unrecorded match(es): %s"
                          % (rd["n"], len(unrecorded), ", ".join(unrecorded)))
+    dq = disqualified_set(state)
     survivors = []
     for m in rd["matches"]:
+        winner = m["winner"]
+        if m["a"] in dq and m["b"] in dq:
+            # both sides disqualified: nobody won, so nobody goes on. Both are out
+            # here, in the round they forfeited, and neither is carried forward.
+            for aid in (m["a"], m["b"]):
+                v = state["agents"][aid]
+                v["alive"] = False
+                v["eliminated_in"] = rd["n"]
+                v["eliminated_by"] = None
+            continue
         loser = state["agents"][m["loser"]]
         loser["alive"] = False
         loser["eliminated_in"] = rd["n"]
-        loser["eliminated_by"] = m["winner"]
+        loser["eliminated_by"] = winner
         for aid in (m["a"], m["b"]):
             rev = revised_out(state["dir"], rd["n"], m["id"], aid)
             if _has_output(rev):
                 state["agents"][aid]["solution"] = rev
-        survivors.append(m["winner"])
+        survivors.append(winner)
+    for aid in sorted(dq):
+        v = state["agents"][aid]
+        if v["alive"]:
+            # a disqualified competitor cannot be the winner of its own forfeit
+            v["alive"] = False
+            v["eliminated_in"] = rd["n"]
+            v["eliminated_by"] = None
     if rd["bye"]:
         state["agents"][rd["bye"]]["byes"] += 1
         survivors.append(rd["bye"])
+    survivors = [a for a in survivors if a not in dq]
     rd["closed"] = True
     open_round(state, survivors)
     return survivors
@@ -533,6 +558,10 @@ def rounds_played(state):
 
 def alive_ids(state):
     return sorted(a for a, v in state["agents"].items() if v["alive"])
+
+
+def disqualified_set(state):
+    return set(e["agent"] for e in state.get("disqualified") or [])
 
 
 # ---------------------------------------------------------------- verdicts
@@ -663,8 +692,21 @@ def collect_rows(state, set_aside=True):
     rd = current_round(state)
     if rd is None:
         return rows
+    dq = disqualified_set(state)
+    reasons = {e["agent"]: e["reason"] for e in state.get("disqualified") or []}
     for m in rd["matches"]:
         if m["winner"]:
+            continue
+        out = [x for x in (m["a"], m["b"]) if x in dq]
+        if out:
+            # forfeit, recorded like any verdict: no judge job ever runs for it
+            winner = m["a"] if len(out) == 2 else (m["b"] if out[0] == m["a"] else m["a"])
+            record(state, m["id"], winner, reason="disqualified", source="forfeit")
+            if len(out) == 2:
+                note = "forfeit: %s and %s are both disqualified, both are out" % (m["a"], m["b"])
+            else:
+                note = "forfeit: %s disqualified (%s), %s advances" % (out[0], reasons.get(out[0]), winner)
+            rows.append({"id": m["id"], "what": "recorded", "note": note, "path": ""})
             continue
         path = verdict_out(d, rd["n"], m["id"])
         if not _has_output(path):
@@ -725,9 +767,10 @@ def phase_jobs(state, phase):
         if rd is None:
             return []
         n = rd["n"]
+        dq = disqualified_set(state)
         for m in rd["matches"]:
-            if m["winner"]:
-                continue
+            if m["winner"] or (dq & {m["a"], m["b"]}):
+                continue    # a match with a disqualified side is forfeited at collect
             a, b = m["a"], m["b"]
             if phase == "attack":
                 for me, opp in ((a, b), (b, a)):
@@ -1239,9 +1282,21 @@ def cmd_disqualify(args):
     with open(src, "w", encoding="utf-8") as fh:
         fh.write("NO OUTPUT\n")
     dq.append({"agent": aid, "reason": args.reason})
+    rd = state["rounds"][0]
+    if rd["bye"] == aid:
+        # a disqualified agent can never keep the bye: a paired competitor takes
+        # the free pass and the forfeit moves into that competitor's match
+        partner = next(x for m in rd["matches"] for x in (m["a"], m["b"])
+                       if x not in disqualified_set(state))
+        m = next(m for m in rd["matches"] if partner in (m["a"], m["b"]))
+        if m["a"] == partner:
+            m["a"] = aid
+        else:
+            m["b"] = aid
+        rd["bye"] = partner
     save_state(state)
     print("%s disqualified: %s" % (aid, args.reason))
-    print("  its spawn solution moved to %s; %s now reads NO OUTPUT, so it loses on the rubric" % (dst, src))
+    print("  its spawn solution moved to %s; it gets no round-1 jobs and forfeits its match" % dst)
     print("then: %s" % _cmd("next"))
     return 0
 

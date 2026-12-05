@@ -99,6 +99,12 @@ stays near zero.
   arena task must therefore contain no untrusted third-party text (web pages,
   emails, documents from others) unless every usable engine is limited to
   file tools.
+- PATH auto-detect (no roster file) only ever picks `claude`, the one template
+  restricted to file tools. Every other CLI is auto-detected only when env
+  `AUXLY_ARENA_ALLOW_UNSANDBOXED=1` is set, because their templates skip the
+  CLI's approval prompts; `engines` and `start` then print one warning naming
+  them as unsandboxed. To run any CLI without that env, give it an entry in a
+  roster file: that is the explicit opt-in.
 - If the user says stop, stop. `bracket.py status` shows where it got to and
   `arena_run.py auto` resumes it later.
 

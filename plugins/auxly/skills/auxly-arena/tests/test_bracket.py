@@ -709,11 +709,197 @@ class Disqualify(TempDir):
         self.assertEqual(read(src), "NO OUTPUT\n")
         self.assertEqual(read(os.path.join(d, "disqualified", "a003.md")), "solution by a003")
         self.assertEqual(load(d)["disqualified"], [{"agent": "a003", "reason": "plagiarised the baseline"}])
+
+    def drive(self, d):
+        """Take a run from next to done through the CLI, faking every job output."""
+        for _ in range(200):
+            js = json.loads(self.ok("next", "--json", "--dir", d))
+            step = js["step"]
+            if step == "done":
+                return
+            if step in ("collect", "advance"):
+                out = self.ok(step, "--json", "--dir", d) if step == "collect" else self.ok(step, "--dir", d)
+                if step == "collect":
+                    res = json.loads(out)
+                    self.assertTrue(res["ok"], res)
+                continue
+            phase = js["phase"]
+            self.ok("prompts", phase, "--dir", d)
+            jobs = B.phase_jobs(load(d), phase)
+            self.assertTrue(jobs, "phase %s has no jobs but next said to run it" % phase)
+            for j in jobs:
+                for p in j["outputs"]:
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                if phase == "spawn":
+                    write(j["outputs"][0], "solution by %s" % j["agent"])
+                elif phase == "attack":
+                    write(j["outputs"][0], "ATTACK 1 [MINOR] too short\nWhere: line 1\nProblem: short.\n")
+                elif phase == "defend":
+                    write(j["outputs"][0], "ATTACK 1: CONCEDE.\n")
+                    write(j["outputs"][1], "revised by %s" % j["agent"])
+                elif phase == "judge":
+                    a, b = j["a"], j["b"]
+                    v = {"match": j["match"], "scores": {a: {k: 9 for k, _ in B.WEIGHTS},
+                                                         b: {k: 4 for k, _ in B.WEIGHTS}},
+                         "winner": a, "reason": "fake", "standing": {a: [], b: []}}
+                    write(j["outputs"][0], json.dumps(v))
+                elif phase == "final":
+                    v = {"scores": {"X": {k: 8 for k, _ in B.WEIGHTS}, "Y": {k: 4 for k, _ in B.WEIGHTS}},
+                         "winner": "X", "reason": "fake", "fixed": []}
+                    write(j["outputs"][0], json.dumps(v))
+
+    def fake_round_jobs(self, d):
+        """Run prompts attack/defend/judge and fake every output they list."""
+        for phase in ("attack", "defend", "judge"):
+            self.ok("prompts", phase, "--dir", d)
+            jobs = B.phase_jobs(load(d), phase)
+            for j in jobs:
+                for p in j["outputs"]:
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                if phase == "attack":
+                    write(j["outputs"][0], "ATTACK 1 [MINOR] too short\n")
+                elif phase == "defend":
+                    write(j["outputs"][0], "ATTACK 1: CONCEDE.\n")
+                    write(j["outputs"][1], "revised by %s" % j["agent"])
+                else:
+                    a, b = j["a"], j["b"]
+                    v = {"match": j["match"], "scores": {a: {k: 9 for k, _ in B.WEIGHTS},
+                                                         b: {k: 4 for k, _ in B.WEIGHTS}},
+                         "winner": a, "reason": "fake", "standing": {a: [], b: []}}
+                    write(j["outputs"][0], json.dumps(v))
+
+    def test_disqualified_agent_gets_no_jobs_and_forfeits_round_1(self):
+        d = os.path.join(self.tmp, "forfeit")
+        st = self.setup_run(d)
+        m0 = st["rounds"][0]["matches"][0]
+        dq_agent, opp = m0["a"], m0["b"]
+        self.ok("disqualify", dq_agent, "--reason", "cheated", "--dir", d)
+        for phase in ("attack", "defend", "judge"):
+            jobs = json.loads(self.ok("prompts", phase, "--json", "--dir", d))["jobs"]
+            self.assertFalse([j for j in jobs if j.get("agent") == dq_agent],
+                             "%s still lists a job for the disqualified agent" % phase)
+        judge_jobs = json.loads(self.ok("prompts", "judge", "--json", "--dir", d))["jobs"]
+        self.assertFalse([j for j in judge_jobs if j.get("match") == m0["id"]],
+                         "the forfeited match still has a judge job")
+        self.fake_round_jobs(d)
+        res = json.loads(self.ok("collect", "--json", "--dir", d))
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(res["recorded"], 1, "the forfeit is recorded like a verdict")
         st = load(d)
+        m = next(x for x in st["rounds"][0]["matches"] if dq_agent in (x["a"], x["b"]))
+        self.assertEqual(m["winner"], opp, "the healthy opponent wins by forfeit")
+        self.assertEqual(m["loser"], dq_agent)
+        self.assertEqual(m["reason"], "disqualified")
+        self.ok("advance", "--dir", d)
+        st = load(d)
+        self.assertFalse(st["agents"][dq_agent]["alive"])
+        self.assertEqual(st["agents"][dq_agent]["eliminated_in"], 1)
+        self.assertEqual(st["agents"][dq_agent]["eliminated_by"], opp)
+        self.drive(d)
+        st = load(d)
+        alive = [a for a, v in st["agents"].items() if v["alive"]]
+        self.assertEqual(alive, [st["champion"]], "exactly one champion")
+        self.assertNotEqual(st["champion"], dq_agent)
+        self.assertEqual(len(st["agents"]), 8)
+
+    def test_disqualified_agent_never_keeps_the_bye(self):
+        d = os.path.join(self.tmp, "bye")
+        st = self.setup_run(d, n=7)
         rd = st["rounds"][0]
-        in_round = [x for m in rd["matches"] for x in (m["a"], m["b"])] + [rd["bye"]] if rd["bye"] else \
-                   [x for m in rd["matches"] for x in (m["a"], m["b"])]
-        self.assertIn("a003", in_round, "the disqualified agent still plays round 1 and loses on NO OUTPUT")
+        self.assertIsNotNone(rd["bye"], "7 agents: round 1 has a bye")
+        holder = rd["bye"]
+        self.ok("disqualify", holder, "--reason", "cheated", "--dir", d)
+        rd = load(d)["rounds"][0]
+        self.assertNotEqual(rd["bye"], holder, "the bye must move to a real competitor")
+        in_match = [x for m in rd["matches"] for x in (m["a"], m["b"])]
+        self.assertIn(holder, in_match, "the disqualified agent forfeits inside a match instead")
+        self.assertNotIn(rd["bye"], in_match, "the new bye holder is not also paired")
+        for phase in ("attack", "defend", "judge"):
+            jobs = json.loads(self.ok("prompts", phase, "--json", "--dir", d))["jobs"]
+            self.assertFalse([j for j in jobs if j.get("agent") == holder],
+                             "%s still lists a job for the disqualified bye holder" % phase)
+        self.fake_round_jobs(d)
+        res = json.loads(self.ok("collect", "--json", "--dir", d))
+        self.assertTrue(res["ok"], res)
+        self.ok("advance", "--dir", d)
+        st = load(d)
+        self.assertFalse(st["agents"][holder]["alive"])
+        self.assertEqual(len(st["rounds"][-1]["alive"]), 4, "3 match winners plus the moved bye")
+        self.drive(d)
+        st = load(d)
+        alive = [a for a, v in st["agents"].items() if v["alive"]]
+        self.assertEqual(alive, [st["champion"]])
+        self.assertNotEqual(st["champion"], holder)
+
+    def test_both_sides_disqualified_are_both_eliminated(self):
+        d = os.path.join(self.tmp, "both")
+        st = self.setup_run(d, n=4)
+        m0 = st["rounds"][0]["matches"][0]
+        for aid in (m0["a"], m0["b"]):
+            self.ok("disqualify", aid, "--reason", "cheated", "--dir", d)
+        for phase in ("attack", "defend", "judge"):
+            jobs = json.loads(self.ok("prompts", phase, "--json", "--dir", d))["jobs"]
+            self.assertFalse([j for j in jobs if j.get("match") == m0["id"]],
+                             "%s still lists a job for the all-disqualified match" % phase)
+        self.fake_round_jobs(d)
+        res = json.loads(self.ok("collect", "--json", "--dir", d))
+        self.assertTrue(res["ok"], res)
+        self.ok("advance", "--dir", d)
+        st = load(d)
+        dq = {e["agent"] for e in st["disqualified"]}
+        self.assertFalse(st["agents"][m0["a"]]["alive"], "both disqualified sides are out")
+        self.assertFalse(st["agents"][m0["b"]]["alive"], "both disqualified sides are out")
+        for aid in (m0["a"], m0["b"]):
+            self.assertEqual(st["agents"][aid]["eliminated_in"], 1,
+                             "%s stays eliminated in the round it forfeited" % aid)
+        for rd in st["rounds"][1:]:
+            self.assertFalse(dq & set(rd["alive"]),
+                             "round %d keeps a disqualified agent alive" % rd["n"])
+            for m in rd["matches"]:
+                self.assertFalse(dq & {m["a"], m["b"]},
+                                 "round %d pairs a disqualified agent" % rd["n"])
+        self.drive(d)
+        st = load(d)
+        alive = [a for a, v in st["agents"].items() if v["alive"]]
+        self.assertEqual(alive, [st["champion"]], "exactly one champion")
+        self.assertNotIn(st["champion"], dq, "the champion is not a disqualified agent")
+        for aid in (m0["a"], m0["b"]):
+            self.assertNotIn(aid, alive)
+            self.assertEqual(st["agents"][aid]["eliminated_in"], 1,
+                             "%s stays eliminated in the round it forfeited" % aid)
+
+    def test_disqualified_pair_never_leaks_into_a_later_round(self):
+        d = os.path.join(self.tmp, "both8")
+        st = self.setup_run(d, n=8)
+        m0 = st["rounds"][0]["matches"][0]
+        for aid in (m0["a"], m0["b"]):
+            self.ok("disqualify", aid, "--reason", "cheated", "--dir", d)
+        self.fake_round_jobs(d)
+        res = json.loads(self.ok("collect", "--json", "--dir", d))
+        self.assertTrue(res["ok"], res)
+        self.ok("advance", "--dir", d)
+        st = load(d)
+        dq = {e["agent"] for e in st["disqualified"]}
+        rd2 = st["rounds"][1]
+        self.assertEqual(len(rd2["alive"]), 3, "the 3 healthy match winners survive round 1")
+        self.assertFalse(dq & set(rd2["alive"]), "round 2 keeps a disqualified agent alive")
+        for m in rd2["matches"]:
+            self.assertFalse(dq & {m["a"], m["b"]}, "round 2 pairs a disqualified agent")
+        self.drive(d)
+        st = load(d)
+        alive = [a for a, v in st["agents"].items() if v["alive"]]
+        self.assertEqual(alive, [st["champion"]], "exactly one champion")
+        self.assertNotIn(st["champion"], dq, "the champion is not a disqualified agent")
+        for aid in (m0["a"], m0["b"]):
+            self.assertFalse(st["agents"][aid]["alive"])
+            self.assertEqual(st["agents"][aid]["eliminated_in"], 1,
+                             "%s stays eliminated in the round it forfeited" % aid)
+        for rd in st["rounds"][1:]:
+            self.assertFalse(dq & set(rd["alive"]),
+                             "round %d keeps a disqualified agent alive" % rd["n"])
+            for m in rd["matches"]:
+                self.assertFalse(dq & {m["a"], m["b"]},
+                                 "round %d pairs a disqualified agent" % rd["n"])
 
     def test_refuses_before_spawn_is_done(self):
         d = os.path.join(self.tmp, "early")
