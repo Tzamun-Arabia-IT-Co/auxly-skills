@@ -29,6 +29,22 @@ SKILL_MARKER_RE = re.compile(r'"name"\s*:\s*"Skill"')
 SKILL_INPUT_RE = re.compile(r'"skill"\s*:\s*"([^"]+)"')
 TIMESTAMP_RE = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
 STRUCTURAL_KEYS = {"plugins", "repositories", "skills", "commands", "mcpServers"}
+SAFE_RE = re.compile(r"^[A-Za-z0-9_.:@/~<>+ -]{1,200}$")
+UNSAFE_NAME = "<unsafe name>"
+
+
+def safe(text):
+    """Report-safe form of a filesystem-derived name, plugin id, label or path.
+
+    These values come from directory names, file stems, installed_plugins.json
+    keys and project dirs (cwd may be an untrusted clone), and the Markdown
+    report is read by an agent. Anything outside the whitelist (newlines,
+    backticks, control characters, other Markdown) becomes <unsafe name> so it
+    cannot inject text into the report; callers print no offload command line
+    for such items. JSON keeps the raw values.
+    """
+    text = str(text)
+    return text if SAFE_RE.fullmatch(text) else UNSAFE_NAME
 
 
 def read_text(path):
@@ -125,8 +141,10 @@ def make_record(target, kind, name, plugin=None, enabled=True, skill=True, broke
     marketplace = None
     if plugin and "@" in plugin:
         marketplace = plugin.split("@", 1)[1]
+    full = "%s:%s" % (short_plugin_name(plugin), name) if plugin else name
     return {
-        "name": "%s:%s" % (short_plugin_name(plugin), name) if plugin else name,
+        "name": full,
+        "unsafe_name": safe(full) != full,
         "kind": kind,
         "plugin": plugin,
         "plugin_id": plugin,
@@ -663,8 +681,8 @@ def _dup_group_line(group, config_dirs):
     keep = next(m for m in members if m.get("keep"))
     extras = [m for m in members if not m.get("keep")]
     return "- `%s`: keep `%s`, extra copies at %s" % (
-        keep["name"], display_path(keep["path"], config_dirs),
-        ", ".join("`%s`" % display_path(m["path"], config_dirs) for m in extras))
+        safe(keep["name"]), safe(display_path(keep["path"], config_dirs)),
+        ", ".join("`%s`" % safe(display_path(m["path"], config_dirs)) for m in extras))
 
 
 def render_markdown(data, full=False):
@@ -700,7 +718,7 @@ def render_markdown(data, full=False):
             uses = sum(r["uses"] for r in recs)
             last = max([r["last_used"] for r in recs if r["last_used"]] or ["unknown"])
             out.append("- `%s` (%s, %d use%s, last %s%s)" % (
-                name, kinds, uses, "" if uses == 1 else "s", last,
+                safe(name), kinds, uses, "" if uses == 1 else "s", safe(last),
                 ", %d copies" % len(recs) if len(recs) > 1 else ""))
     else:
         out.append("- none")
@@ -709,8 +727,8 @@ def render_markdown(data, full=False):
     sec("Unused by location")
     if groups:
         for g in groups:
-            out.append("### %s (%d skills, ~%d tokens/turn)" % (g["label"], g["count"], g["tokens"]))
-            names = ["`%s`" % m["name"] for m in g["members"][:10]]
+            out.append("### %s (%d skills, ~%d tokens/turn)" % (safe(g["label"]), g["count"], g["tokens"]))
+            names = ["`%s`" % safe(m["name"]) for m in g["members"][:10]]
             out.append("- " + ", ".join(names))
             if g["count"] > 10:
                 out.append("- and %d more" % (g["count"] - 10))
@@ -732,13 +750,19 @@ def render_markdown(data, full=False):
     sec("Oversized descriptions (over %d chars)" % data["desc_limit"])
     if oversized:
         out.append("%d oversized; longest:" % len(oversized))
-        out += ["- `%s` (%s, %d chars)" % (r["name"], r["class"], r["description_chars"])
+        out += ["- `%s` (%s, %d chars)" % (safe(r["name"]), r["class"], r["description_chars"])
                 for r in oversized[:10]]
     else:
         out.append("- none")
 
     sec("Caveats")
+    scanned = "config %s; project %s" % (", ".join(safe(display_path(c, cfg)) for c in cfg),
+                                         ", ".join(safe(display_path(p, cfg)) for p in data["project_dirs"]))
+    if data["skills_roots"]:
+        scanned += "; skills roots %s" % ", ".join(safe(display_path(r, cfg)) for r in data["skills_roots"])
     out += [
+        "- Scanned locations: %s. The project dir is scanned because Claude Code loads project "
+        "skills from there." % scanned,
         "- Usage comes from Claude Code transcripts in the scanned config dirs only. Usage in other "
         "AI tools (codex, gemini, opencode, kimi, qwen, ...) is NOT visible here.",
         "- Only the last %d days count; older transcripts are ignored." % data["days"],
@@ -746,16 +770,20 @@ def render_markdown(data, full=False):
         "description listing only, not skill bodies.",
         "- v1 changes nothing: this script is read-only (it writes only the optional --out file).",
     ]
+    skipped = sum(1 for r in skills if r["unsafe_name"])
+    if skipped:
+        out.append("- Skipped %d unsafe names: filesystem values that failed the safety check are "
+                   "shown as %s and get no offload command." % (skipped, UNSAFE_NAME))
     for hub in data["hubs"]:
         out.append("- Hub skill `%s` references %d other skills; treated as a router/preamble and its "
-                   "references were ignored (none of them are counted as referenced)." % (hub["name"], hub["references"]))
+                   "references were ignored (none of them are counted as referenced)." % (safe(hub["name"]), hub["references"]))
     shared = [r for r in skills if "shared_source" in r["flags"]]
     if shared:
         out.append("- Shared sources: %d skill(s) live outside the tree or are linked into other tools "
                    "(%s%s); offloading one removes it from every tool that links to it."
-                   % (len(shared), ", ".join("`%s`" % r["name"] for r in shared[:10]),
+                   % (len(shared), ", ".join("`%s`" % safe(r["name"]) for r in shared[:10]),
                       ", ..." if len(shared) > 10 else ""))
-    out += ["- Note: %s" % w for w in data["warnings"]]
+    out += ["- Note: %s" % safe(w) for w in data["warnings"]]
 
     sec("Next steps")
     steps = []
@@ -773,15 +801,15 @@ def render_markdown(data, full=False):
         if in_use:
             # disabling would also remove skills the user still runs: keep, just say so
             steps.append("- plugin %s: %d of %d skills unused, partly in use, keep"
-                         % (pname, g["count"], len(enabled)))
+                         % (safe(pname), g["count"], len(enabled)))
         else:
-            line = "- Disable plugin %s: %d unused skills, ~%d tokens/turn" % (pname, g["count"], g["tokens"])
+            line = "- Disable plugin %s: %d unused skills, ~%d tokens/turn" % (safe(pname), g["count"], g["tokens"])
             if g.get("provides"):
                 line += "; disabling also removes its %s" % ", ".join(g["provides"])
             steps.append(line)
     for g in groups:
         if not g["label"].startswith("plugin "):
-            steps.append("- Offload %d unused skills from %s: ~%d tokens/turn" % (g["count"], g["label"], g["tokens"]))
+            steps.append("- Offload %d unused skills from %s: ~%d tokens/turn" % (g["count"], safe(g["label"]), g["tokens"]))
     if extras["count"]:
         steps.append("- Remove %d duplicate copies: ~%d tokens/turn" % (extras["count"], extras["tokens"]))
     if not steps:
@@ -797,7 +825,7 @@ def render_markdown(data, full=False):
 
     if full:
         sec("Referenced (kept)")
-        out += ["- `%s` - kept: referenced by `%s`" % (r["name"], r.get("kept_by", "?"))
+        out += ["- `%s` - kept: referenced by `%s`" % (safe(r["name"]), safe(r.get("kept_by", "?")))
                 for r in sorted([r for r in skills if r["class"] == "referenced"], key=lambda r: r["name"])] or ["- none"]
         sec("Duplicates (detail)")
         for group in detail:
@@ -809,11 +837,11 @@ def render_markdown(data, full=False):
                     tag = "keep"
                 else:
                     tag = "offload, ~%d tokens" % rec["tokens"]
-                out.append("  - `%s` at `%s` (%s)" % (rec["name"], rec["path"], tag))
+                out.append("  - `%s` at `%s` (%s)" % (safe(rec["name"]), safe(rec["path"]), tag))
         sec("Unused (full, largest descriptions first)")
         for g in groups:
-            out.append("### %s (%d skills, ~%d tokens/turn)" % (g["label"], g["count"], g["tokens"]))
-            out += ["- `%s` (%d chars, ~%d tokens)%s" % (m["name"], m["description_chars"], m["tokens"],
+            out.append("### %s (%d skills, ~%d tokens/turn)" % (safe(g["label"]), g["count"], g["tokens"]))
+            out += ["- `%s` (%d chars, ~%d tokens)%s" % (safe(m["name"]), m["description_chars"], m["tokens"],
                     ", shared source" if "shared_source" in m["flags"] else "") for m in g["members"]]
         sec("Offload candidates (detail)")
         candidates = sorted([r for r in skills if r["class"] == "unused"
@@ -822,30 +850,35 @@ def render_markdown(data, full=False):
         if not candidates:
             out.append("- none")
         for rec in candidates:
+            if (rec["unsafe_name"] or safe(rec["path"]) != rec["path"]
+                    or safe(rec["dir"]) != rec["dir"]):
+                # a command built from an unsafe value could be dangerous: no command line at all
+                out.append("- %s: unsafe name or path; no offload command offered." % UNSAFE_NAME)
+                continue
             if "shared_source" in rec["flags"]:
                 out.append("- `%s` is a shared source (%s); offloading it removes it from every tool that "
-                           "links to it (%d link(s) found). Decide manually." % (rec["name"], rec["class"], rec["shared_links"]))
+                           "links to it (%d link(s) found). Decide manually." % (safe(rec["name"]), rec["class"], rec["shared_links"]))
             elif rec["kind"] in ("plugin", "plugin-command"):
                 out.append("- `%s`: disable the whole plugin instead of moving files (in Claude Code: "
                            "/plugin, or set it to false in enabledPlugins in settings.json). Saves ~%d "
-                           "tokens/turn." % (rec["name"], rec["tokens"]))
+                           "tokens/turn." % (safe(rec["name"]), rec["tokens"]))
             else:
                 archive = archive_for(rec, cfg)
                 offload = rec["path"] if rec["kind"] in ("command", "plugin-command") else rec["dir"]
                 if archive:
                     out.append("- `mv '%s' '%s/'` - moves `%s` out of context, reversible, ~%d tokens/turn "
-                               "saved." % (offload, archive, rec["name"], rec["tokens"]))
+                               "saved." % (safe(offload), safe(archive), safe(rec["name"]), rec["tokens"]))
                 else:
                     out.append("- `%s` at `%s`: move it out of the skills root it lives in, reversible, "
-                               "~%d tokens/turn saved." % (rec["name"], rec["dir"], rec["tokens"]))
+                               "~%d tokens/turn saved." % (safe(rec["name"]), safe(rec["dir"]), rec["tokens"]))
         broken = sorted([r for r in skills if r["class"] == "broken"], key=lambda r: r["name"])
         sec("Broken (no readable SKILL.md)")
-        out += ["- `%s` at `%s`" % (r["name"], display_path(r["dir"], cfg)) for r in broken] or ["- none"]
+        out += ["- `%s` at `%s`" % (safe(r["name"]), safe(display_path(r["dir"], cfg))) for r in broken] or ["- none"]
         sec("Disabled plugins (no token cost)")
         by_plugin = {}
         for rec in [r for r in skills if not r["enabled"]]:
             by_plugin.setdefault(rec["plugin"] or rec["location"], []).append(rec)
-        out += ["- %s: %s" % (p, ", ".join("`%s`" % r["name"] for r in rs))
+        out += ["- %s: %s" % (safe(p), ", ".join("`%s`" % safe(r["name"]) for r in rs))
                 for p, rs in sorted(by_plugin.items())] or ["- none"]
     out.append("")
     return "\n".join(out)
