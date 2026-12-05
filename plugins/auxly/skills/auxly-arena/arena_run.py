@@ -320,12 +320,27 @@ def find_run(root):
         raise ArenaRunError("%s is not a lone regular file; refusing to follow it" % latest)
     try:
         fd = os.open(latest, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            d = fh.read().strip()
     except OSError as e:
         raise ArenaRunError("%s is not a lone regular file; refusing to follow it (%s)"
                             % (latest, e))
-    if os.path.islink(d):
+    try:
+        # the open fd is the truth, not the earlier lstat: a swap between the
+        # two (a hard link renamed over the pointer, a fifo, a directory) is
+        # refused here, on the fd itself
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ArenaRunError("%s is not a lone regular file; refusing to follow it" % latest)
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        try:                               # only while the fd is still ours
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    with fh:
+        d = fh.read().strip()
+    named = d.rstrip(os.sep)               # "<run>/" would defeat the islink check
+    if os.path.islink(named):
         raise ArenaRunError("%s names %s, itself a symlink; refusing to run there"
                             % (latest, d))
     run_real = os.path.realpath(d)
@@ -339,8 +354,20 @@ def find_run(root):
 
 def load_state(run_dir):
     """arena.json is a control file, but a run-dir file all the same: read it
-    through read_output so a planted symlink is refused, never followed."""
-    return json.loads(read_output(run_dir, os.path.join(run_dir, "arena.json")))
+    through read_output so a planted symlink is refused, never followed. It is
+    engine-editable, and it carries the run dir every later containment check
+    works from, so it must name the very run dir it was loaded from: fail
+    closed on a moved or forged state, never act on it."""
+    state = json.loads(read_output(run_dir, os.path.join(run_dir, "arena.json")))
+    if not isinstance(state, dict):
+        raise ArenaRunError("arena.json in %s is not a JSON object; refusing" % run_dir)
+    named = os.path.realpath(str(state.get("dir", "")))
+    if named != os.path.realpath(run_dir):
+        raise ArenaRunError("arena.json in %s names dir %s, not this run dir; refusing "
+                            "to act on state that was moved or edited"
+                            % (run_dir, state.get("dir")))
+    state["dir"] = named            # every containment check now uses the verified dir
+    return state
 
 
 def load_meta(run_dir, no_jev=None, max_parallel=None):
@@ -408,6 +435,32 @@ def save_writers(run_dir, writers):
 # whole files with atomic_write, so a planted symlink gets an error, never a
 # write through it to wherever it points.
 
+def safe_parent(run_dir, path):
+    """safe_target's ancestor walk on its own: refuse (raise) when any existing
+    ancestor between path's parent and the run dir is a symlink, or when one
+    resolves outside the run dir. Says nothing about path itself (a symlink AT
+    path is fine here: callers that remove it do so with lstat/remove, which
+    never follow) and creates nothing."""
+    run = os.path.realpath(run_dir)
+    anc = os.path.dirname(os.path.abspath(path))
+    while True:
+        if os.path.islink(anc):
+            raise ArenaRunError(
+                "refusing to touch %s: %s is a symlink planted inside the run dir"
+                % (path, anc))
+        real = os.path.realpath(anc)
+        if real == run:
+            return real
+        if not real.startswith(run + os.sep):
+            break                       # outside, or reached the root: refused below
+        up = os.path.dirname(anc)
+        if up == anc:
+            break
+        anc = up
+    raise ArenaRunError("refusing to touch %s: it resolves outside the run dir %s"
+                        % (path, run_dir))
+
+
 def safe_target(run_dir, path):
     """Vet a write target inside the run dir and return it. Refuse (raise)
     when path itself is a symlink, dangling included, or when its parent
@@ -420,22 +473,7 @@ def safe_target(run_dir, path):
             "refusing to write %s: it is a symlink planted inside the run dir" % path)
     if os.path.realpath(p) == run:         # the run dir itself is its own valid parent
         return p
-    anc = os.path.dirname(p)
-    while True:
-        if os.path.islink(anc):
-            raise ArenaRunError(
-                "refusing to write %s: %s is a symlink planted inside the run dir"
-                % (path, anc))
-        real = os.path.realpath(anc)
-        if real == run:
-            break
-        if not real.startswith(run + os.sep):
-            raise ArenaRunError("refusing to write %s: it resolves outside the run dir %s"
-                                % (path, run_dir))
-        up = os.path.dirname(anc)
-        if up == anc:
-            break                       # reached the root; containment above caught it
-        anc = up
+    safe_parent(run_dir, p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     return p
 
@@ -661,14 +699,20 @@ def read_output(run_dir, path, errors="strict"):
         if not (real == run or real.startswith(run + os.sep)):
             raise ArenaRunError("refusing to read %s: it resolves outside the run dir %s"
                                 % (path, run_dir))
-        with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
-            return fh.read()
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors=errors)
     except BaseException:
+        # reached only while read_output still owns the fd: once fdopen has
+        # taken ownership, closing here would be a second close of a closed
+        # descriptor (EBADF at best, an unrelated fd at worst). The read
+        # below runs outside this handler, so a failing read closes the fd
+        # exactly once, through fh.
         try:
             os.close(fd)
         except OSError:
             pass
         raise
+    with fh:
+        return fh.read()
 
 
 def build_cmd(eng, brief_path):
@@ -731,6 +775,12 @@ class Attempt:
             except OSError:
                 pass
         with self.sem:
+            # re-vet under the semaphore: the first checks ran before it was
+            # taken, so an engine racing the runner could swap a vetted path
+            # for a symlink after them and before these
+            safe_target(self.run_dir, self.log)
+            for p in self.job["outputs"]:
+                safe_target(self.run_dir, p)
             with self.open_log() as lh:
                 # Every output is created empty before the engine starts: the
                 # empty file is swapped in whole via atomic_write, so a symlink
@@ -743,6 +793,7 @@ class Attempt:
                 # not a result: bracket.py counts only a non-empty output as
                 # done, so a leftover empty file never passes for an answer.
                 for p in self.job["outputs"]:
+                    safe_target(self.run_dir, p)   # again, immediately before the write
                     try:
                         atomic_write(p, "")
                     except OSError as e:
@@ -773,6 +824,19 @@ class Attempt:
               and all(real_output(self.run_dir, p) for p in self.job["outputs"]))
         if not ok:
             for p in self.job["outputs"]:          # drop partial output before the retry
+                try:
+                    # vet the parent chain first: an engine that swapped an
+                    # output's parent dir for a symlink must never win a
+                    # remove through it (lstat and remove follow ancestors)
+                    safe_parent(self.run_dir, p)
+                except (ArenaRunError, OSError) as e:
+                    try:
+                        safe_append(self.run_dir, self.log,
+                                    "arena_run: cleanup skipped %s: %s\n"
+                                    % (_esc(p), _esc(str(e))))
+                    except (OSError, ArenaRunError):
+                        pass                       # no safe log left: nothing to log to
+                    continue
                 try:
                     st = os.lstat(p)               # lstat: a planted symlink is removed itself,
                 except OSError:                    # dangling included, never followed

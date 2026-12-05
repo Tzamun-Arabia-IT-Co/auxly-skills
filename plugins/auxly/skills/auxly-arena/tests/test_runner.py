@@ -1519,6 +1519,66 @@ class ReadOutputGating(unittest.TestCase):
         self.assertEqual(arena_run.read_output(run, task), "a real task\n")
 
 
+class NoDoubleClose(unittest.TestCase):
+    """read_output closes the raw fd on error only while it still owns it:
+    once os.fdopen has taken ownership, the file object closes the fd exactly
+    once, so a failing read must never attempt a second close of the same fd
+    (it would land on EBADF at best, on an unrelated fd at worst)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-fd-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.run = os.path.join(self.tmp, "run")
+        os.makedirs(self.run)
+        with open(os.path.join(self.tmp, "sentinel.txt"), "w", encoding="utf-8") as fh:
+            fh.write("keep me\n")
+        self.sentinel = os.open(os.path.join(self.tmp, "sentinel.txt"), os.O_RDONLY)
+        self.addCleanup(os.close, self.sentinel)
+
+    def count_closes(self):
+        """Swap os.close for a counting shim (only read_output's explicit
+        closes go through it; the io layer closes at the C level)."""
+        real = os.close
+        calls = []
+
+        def shim(fd_):
+            calls.append(fd_)
+            return real(fd_)
+
+        os.close = shim
+        self.addCleanup(setattr, os, "close", real)
+        return calls
+
+    def sentinel_still_valid(self):
+        os.fstat(self.sentinel)
+        os.lseek(self.sentinel, 0, os.SEEK_SET)
+        self.assertEqual(os.read(self.sentinel, 7), b"keep me",
+                         "the unrelated sentinel fd is still open and readable")
+
+    def test_a_non_utf8_read_never_closes_the_fd_twice(self):
+        p = os.path.join(self.run, "bad.md")
+        with open(p, "wb") as fh:
+            fh.write(b"keep me\xff\xfe\n")
+        calls = self.count_closes()
+        with self.assertRaises(UnicodeDecodeError):
+            arena_run.read_output(self.run, p)
+        self.assertEqual(calls, [], "os.fdopen owned the fd: read_output closed it again")
+        self.sentinel_still_valid()
+
+    def test_a_gated_refusal_still_closes_its_raw_fd_once(self):
+        outside = os.path.join(self.tmp, "outside.md")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("hard-link secret\n")
+        task = os.path.join(self.run, "task.md")
+        os.link(outside, task)
+        calls = self.count_closes()
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.read_output(self.run, task)
+        self.assertEqual(len(calls), 1,
+                         "the refused fd was never fdopen'd: closed once, no leak")
+        self.sentinel_still_valid()
+
+
 class RealOutputs(TempProject):
     """An output counts as written only when it is a real lone regular file
     inside the run dir: an engine that swaps it for a symlink (outside or at
@@ -1701,6 +1761,39 @@ class StrictLatest(TempProject):
         run = self.init()
         self.assertEqual(arena_run.find_run(self.proj), os.path.realpath(run),
                          "find_run resolves LATEST to the run dir's realpath")
+
+    def test_find_run_refuses_latest_naming_a_symlink_with_a_trailing_slash(self):
+        run = self.init()
+        link = os.path.join(self.proj, ".arena", "run-link")
+        os.symlink(run, link)
+        self.point(link + os.sep)
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.find_run(self.proj)
+
+    def test_find_run_fstats_the_opened_fd(self):
+        run = self.init()
+        latest = os.path.join(self.proj, ".arena", "LATEST")
+        decoy = os.path.join(self.tmp, "latest-decoy.txt")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write(run + "\n")                   # lone: what the gate expects to see
+        twin = os.path.join(self.tmp, "latest-twin.txt")
+        with open(twin, "w", encoding="utf-8") as fh:
+            fh.write(run + "\n")
+        os.remove(latest)
+        os.link(twin, latest)                      # nlink 2: a planted hard link
+        real_lstat = os.lstat
+
+        def lying_lstat(p, *a, **k):
+            # the race: the pre-open gate sees an honest lone regular file,
+            # while the path that gets opened is the hard link
+            if os.path.abspath(p) == os.path.abspath(latest):
+                return real_lstat(decoy)
+            return real_lstat(p, *a, **k)
+
+        os.lstat = lying_lstat
+        self.addCleanup(setattr, os, "lstat", real_lstat)
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.find_run(self.proj)
 
 
 class PrecreatedOutputs(unittest.TestCase):
@@ -1929,6 +2022,66 @@ class PathGuards(unittest.TestCase):
         self.assertFalse(os.path.exists(target), "nothing else ran after the refusal")
 
 
+class SemRecheck(unittest.TestCase):
+    """An engine can swap a vetted path for a symlink between the first vet
+    and the write. Inside the semaphore, right before open_log and before
+    every pre-create write, safe_target runs again: a swap that lands after
+    the first check is refused, and nothing is written through it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-sem-")          # the run dir
+        self.outside = tempfile.mkdtemp(prefix="arena-sem-out-")  # the swap target
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(shutil.rmtree, self.outside, True)
+        target = os.path.join(self.tmp, "r0", "a001.md")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        eng = arena_run.norm_engine("e", {"cmd": fake_cmd("e")})
+        job = {"id": "a001.spawn", "outputs": [target], "prompt": "brief"}
+        self.att = arena_run.Attempt(self.tmp, job, eng, 1, threading.Semaphore(1))
+
+    def swap_after(self, n, swap_fn):
+        """Patch safe_target to behave normally, then swap one run-dir path for
+        a symlink to the outside dir after call n (the engine's race window:
+        the first vet has passed, the semaphore is not released yet)."""
+        orig = arena_run.safe_target
+        calls = {"i": 0}
+
+        def swap_once(run_dir, path):
+            r = orig(run_dir, path)
+            calls["i"] += 1
+            if calls["i"] == n:
+                swap_fn()
+            return r
+
+        arena_run.safe_target = swap_once
+        self.addCleanup(setattr, arena_run, "safe_target", orig)
+
+    def swap_logs(self):
+        logs = os.path.join(self.tmp, "logs")
+        shutil.rmtree(logs, ignore_errors=True)
+        os.symlink(self.outside, logs)
+
+    def swap_r0(self):
+        shutil.rmtree(os.path.join(self.tmp, "r0"))
+        os.symlink(self.outside, os.path.join(self.tmp, "r0"))
+
+    def test_sem_log_recheck_refuses_a_swapped_logs_dir(self):
+        self.swap_after(1, self.swap_logs)      # right after the first log vet
+        with self.assertRaises(arena_run.ArenaRunError):
+            self.att.run(dict(os.environ))
+        self.assertEqual(os.listdir(self.outside), [],
+                         "no log was written through the swapped logs dir")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "r0", "a001.md")),
+                         "the refusal happened before any output was pre-created")
+
+    def test_sem_output_recheck_refuses_a_swapped_output_dir(self):
+        self.swap_after(2, self.swap_r0)        # right after the last top-of-run vet
+        with self.assertRaises(arena_run.ArenaRunError):
+            self.att.run(dict(os.environ))
+        self.assertEqual(os.listdir(self.outside), [],
+                         "nothing was pre-created through the swapped output dir")
+
+
 class NoOutputRefusal(unittest.TestCase):
     """A failed competitor job gets NO OUTPUT written to its outputs; a planted
     symlink in their place must be refused, never written through."""
@@ -1966,6 +2119,34 @@ class DanglingOutput(TempProject):
             with open(spawn_out, encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "NO OUTPUT\n",
                                  "%s's spawn output ended with the runner's marker" % aid)
+
+
+class SwappedOutputDir(TempProject):
+    """End to end: a failing engine replaces the output's parent dir (r0/) with
+    a symlink to an outside dir that already holds a file with the output's
+    basename. The failure cleanup vets the parent chain first and skips: the
+    swap never wins a remove through it, and the skip is logged escaped."""
+
+    def test_cleanup_never_follows_a_swapped_parent_dir(self):
+        outside_glob = os.path.join(self.proj, "swapdir-outside-*")
+        r = self.arena("start", "--task-file", self.task, "--agents", "2", "--seed", "1",
+                       FAKE_SWAP_OUTDIR="1")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        kept = glob.glob(outside_glob)
+        self.assertTrue(kept, "the engines really planted the swapped dirs")
+        for d in kept:
+            files = sorted(os.listdir(d))
+            self.assertEqual(len(files), 1, "one payload per swapped dir: %s" % files)
+            with open(os.path.join(d, files[0]), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "OUTSIDE PAYLOAD - the cleanup must not delete me\n",
+                                 "%s was never removed" % files[0])
+        body = ""
+        for name in os.listdir(os.path.join(self.run_dir(), "logs")):
+            with open(os.path.join(self.run_dir(), "logs", name),
+                      encoding="utf-8", errors="replace") as fh:
+                body += fh.read()
+        self.assertIn("cleanup skipped", body, "every skipped output is logged")
+        self.assertIn("symlink planted", body, "the skip log names the planted symlink")
 
 
 class OutsideOutput(TempProject):
@@ -2208,6 +2389,59 @@ class PinnedRunDir(TempProject):
         with open(forged, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), '{"forged": true}\n',
                              "the forged arena.json was never read or rewritten")
+
+
+class PinnedStateDir(TempProject):
+    """arena.json carries the run dir it belongs to in "dir". It is
+    engine-editable, so both readers fail closed unless that name really is the
+    run dir the file was loaded from: a moved or forged state can never
+    repoint the commands (and their containment checks) somewhere else."""
+
+    def init(self):
+        r = self.bracket("init", "--task-file", self.task, "--engines", "e1,e2,e3",
+                         "--judge-engines", "e1,e2,e3", "--final-engine", "e1",
+                         "--agents", "2", "--seed", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.run_dir()
+
+    def repoint(self, run, outside):
+        st = self.state()
+        st["dir"] = outside
+        with open(os.path.join(run, "arena.json"), "w", encoding="utf-8") as fh:
+            json.dump(st, fh, indent=1)
+
+    def test_runner_load_state_refuses_an_edited_dir(self):
+        run = self.init()
+        outside = os.path.join(self.tmp, "outside-run")
+        self.repoint(run, outside)
+        with self.assertRaises(arena_run.ArenaRunError):
+            arena_run.load_state(run)
+        self.assertFalse(os.path.exists(outside), "the outside path got no files or dirs")
+
+    def test_run_refuses_an_edited_dir_and_creates_nothing_outside(self):
+        run = self.init()
+        outside = os.path.join(self.tmp, "outside-run")
+        os.makedirs(outside)
+        # a decoy complete enough that prompts would really write its briefs
+        # there if the edited "dir" were followed
+        for name in ("task.md", "baseline.md", "rubric.md"):
+            if os.path.exists(os.path.join(run, name)):
+                shutil.copy(os.path.join(run, name), os.path.join(outside, name))
+        keep = sorted(os.listdir(outside))
+        self.repoint(run, outside)
+        with open(os.path.join(run, "arena-run.json"), "w", encoding="utf-8") as fh:
+            json.dump({"data": "public", "no_jev": True, "max_parallel": 4,
+                       "engines": ["e1", "e2", "e3"]}, fh, indent=1)
+        r = self.arena("run", "spawn")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(outside)), keep,
+                         "the outside path got no new files or dirs")
+
+    def test_an_honest_dir_still_loads(self):
+        run = self.init()
+        st = arena_run.load_state(run)
+        self.assertEqual(st["agents_n"], 2, "an untouched arena.json still loads")
 
 
 class RunTamper(TempProject):

@@ -43,6 +43,9 @@ Env knobs:
                       an outside sentinel file
   FAKE_DANGLE_OUT=1   competitor: replace the output with a dangling symlink to
                       an outside path, then exit 1
+  FAKE_SWAP_OUTDIR=1  competitor: replace the output's parent dir with a symlink
+                      to an outside dir that already holds a file with the
+                      output's basename, then exit 1
   FAKE_CTRL_NAME=1    also write a file whose name contains a newline outside
                       .arena/ (a control character the containment log must
                       escape, never paste in raw)
@@ -54,6 +57,7 @@ Standard library only.
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
@@ -226,6 +230,24 @@ def main():
                 pass
             os.symlink(os.path.join(project_root(brief_path), "noout-outside-%s.txt" % job), path)
         print("fake_engine: planted a dangling output symlink for %s" % job)
+        sys.exit(1)
+    if os.environ.get("FAKE_SWAP_OUTDIR") == "1" and role == "competitor":
+        # the payload goes down first, so it is there whatever order the
+        # engines race the shared parent dir in
+        outdir = os.path.dirname(outs[0])
+        outside = os.path.join(project_root(brief_path), "swapdir-outside-%s" % job)
+        os.makedirs(outside, exist_ok=True)
+        write(os.path.join(outside, os.path.basename(outs[0])),
+              "OUTSIDE PAYLOAD - the cleanup must not delete me\n")
+        if os.path.islink(outdir):
+            os.remove(outdir)
+        else:
+            shutil.rmtree(outdir, ignore_errors=True)
+        try:
+            os.symlink(outside, outdir)
+        except OSError:
+            pass                           # a sibling engine swapped it first: still exit 1
+        print("fake_engine: swapped %s for a symlink to %s, failing on purpose" % (outdir, outside))
         sys.exit(1)
     if os.environ.get("FAKE_NO_CREATE") == "1":
         # An engine restricted to file tools can only write to a file that is

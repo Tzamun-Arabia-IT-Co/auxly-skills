@@ -108,6 +108,13 @@ stays near zero.
 - If the user says stop, stop. `bracket.py status` shows where it got to and
   `arena_run.py auto` resumes it later.
 
+## Known limits
+
+The runner checks every path before each write and each read, but it does not
+use directory file descriptors, so an engine racing the runner between a check
+and the write can still win that narrow window. Run untrusted engines
+OS-sandboxed, and do not give the run dir to a hostile shell.
+
 ## The prompt templates
 
 `bracket.py` parses these blocks and fills in the `{{placeholders}}`, writing

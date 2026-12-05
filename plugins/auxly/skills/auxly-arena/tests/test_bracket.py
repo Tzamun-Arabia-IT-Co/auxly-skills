@@ -391,7 +391,7 @@ class CollectJson(TempDir):
         js = json.loads(r.stdout)
         self.assertFalse(js["ok"])
         self.assertEqual(js["recorded"], 0)
-        self.assertEqual(js["invalid"], [os.path.abspath(p) for p in paths],
+        self.assertEqual(js["invalid"], [os.path.realpath(p) for p in paths],
                          "every verdict it could not use, by absolute path")
         self.assertTrue(os.path.isfile(paths[0]),
                         "the file is left in place for the runner to quarantine")
@@ -429,6 +429,34 @@ class Guards(TempDir):
         d = os.path.join(self.tmp, "quick")
         self.ok("init", "--quick", "--task", "t", "--dir", d)
         self.assertEqual(load(d)["agents_n"], 16)
+
+    def test_init_through_symlink_stores_realpaths(self):
+        # macOS /var -> /private/var, or any project reached through a link:
+        # init must store the run dir and every path in it as realpaths, or the
+        # reload pin in load_state makes stored and rebuilt paths disagree.
+        real = os.path.realpath(os.path.join(self.tmp, "real-run"))
+        link = os.path.join(self.tmp, "link-run")
+        os.mkdir(real)
+        os.symlink(real, link)
+        self.ok("init", "--agents", "4", "--seed", "3", "--task", "t", "--dir", link)
+        st = load(link)
+        self.assertEqual(st["dir"], real, "the state names the realpath, not the link")
+        for v in st["agents"].values():
+            self.assertTrue(v["solution"].startswith(real + os.sep),
+                            "solution %s stored under the realpath" % v["solution"])
+        # a reload accepts the stored dir: next --json works and agrees
+        js = json.loads(cli("next", "--json", "--dir", link).stdout)
+        self.assertEqual(js["step"], "run")
+        self.assertEqual(js["alive"], 4)
+        # prompts --json outputs and prompt paths match what init stored
+        jobs = json.loads(cli("prompts", "spawn", "--json", "--dir", link).stdout)["jobs"]
+        self.assertEqual(len(jobs), 4)
+        for j in jobs:
+            self.assertEqual(j["outputs"], [st["agents"][j["agent"]]["solution"]],
+                             "rebuilt output path equals the stored one")
+            self.assertTrue(j["prompt"].startswith(real + os.sep),
+                            "prompt %s written under the realpath" % j["prompt"])
+            self.assertTrue(os.path.isfile(j["prompt"]))
 
     def test_record_rejects_an_outsider(self):
         d = os.path.join(self.tmp, "rec")
@@ -1166,6 +1194,141 @@ class SafeTargets(TempDir):
         self.assertTrue(os.path.islink(os.path.join(d, "arena.json")), "it is left alone")
 
 
+class NoDoubleClose(unittest.TestCase):
+    """read_output closes the raw fd on error only while it still owns it:
+    once os.fdopen has taken ownership, the file object closes the fd exactly
+    once, so a failing read must never attempt a second close of the same fd
+    (it would land on EBADF at best, on an unrelated fd at worst)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-fd-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.run = os.path.join(self.tmp, "run")
+        os.makedirs(self.run)
+        with open(os.path.join(self.tmp, "sentinel.txt"), "w", encoding="utf-8") as fh:
+            fh.write("keep me\n")
+        self.sentinel = os.open(os.path.join(self.tmp, "sentinel.txt"), os.O_RDONLY)
+        self.addCleanup(os.close, self.sentinel)
+
+    def count_closes(self):
+        """Swap os.close for a counting shim (only read_output's explicit
+        closes go through it; the io layer closes at the C level)."""
+        real = os.close
+        calls = []
+
+        def shim(fd_):
+            calls.append(fd_)
+            return real(fd_)
+
+        os.close = shim
+        self.addCleanup(setattr, os, "close", real)
+        return calls
+
+    def sentinel_still_valid(self):
+        os.fstat(self.sentinel)
+        os.lseek(self.sentinel, 0, os.SEEK_SET)
+        self.assertEqual(os.read(self.sentinel, 7), b"keep me",
+                         "the unrelated sentinel fd is still open and readable")
+
+    def test_a_non_utf8_read_never_closes_the_fd_twice(self):
+        p = os.path.join(self.run, "bad.md")
+        with open(p, "wb") as fh:
+            fh.write(b"keep me\xff\xfe\n")
+        calls = self.count_closes()
+        with self.assertRaises(UnicodeDecodeError):
+            B.read_output(self.run, p)
+        self.assertEqual(calls, [], "os.fdopen owned the fd: read_output closed it again")
+        self.sentinel_still_valid()
+
+    def test_a_gated_refusal_still_closes_its_raw_fd_once(self):
+        outside = os.path.join(self.tmp, "outside.md")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("hard-link secret\n")
+        task = os.path.join(self.run, "task.md")
+        os.link(outside, task)
+        calls = self.count_closes()
+        with self.assertRaises(B.ArenaError):
+            B.read_output(self.run, task)
+        self.assertEqual(len(calls), 1,
+                         "the refused fd was never fdopen'd: closed once, no leak")
+        self.sentinel_still_valid()
+
+
+class InitWrites(TempDir):
+    """init writes every file it creates through safe_target plus atomic_write:
+    a symlink planted at a future file in an existing run dir is refused, never
+    followed; on the clean path the same write is a whole-file replace."""
+
+    def init(self, d):
+        env = dict(os.environ, AUXLY_ARENA_CHILD="")
+        return subprocess.run([sys.executable, BRACKET, "init", "--agents", "2",
+                               "--seed", "1", "--task", "t", "--dir", d],
+                              capture_output=True, text=True, env=env)
+
+    def test_a_planted_task_md_is_refused_never_followed_then_replaced(self):
+        d = os.path.join(self.tmp, "pre")
+        os.makedirs(d)                             # an existing, empty run dir
+        victim = os.path.join(self.tmp, "task-victim.md")
+        write(victim, "SENTINEL\n")
+        os.symlink(victim, os.path.join(d, "task.md"))
+        r = self.init(d)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(read(victim), "SENTINEL\n", "never wrote through the planted link")
+        self.assertTrue(os.path.islink(os.path.join(d, "task.md")), "the link was left alone")
+        os.remove(os.path.join(d, "task.md"))
+        r2 = self.init(d)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertFalse(os.path.islink(os.path.join(d, "task.md")))
+        self.assertEqual(read(os.path.join(d, "task.md")), "t\n", "task.md written in whole")
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "rubric.md"), encoding="utf-8") as fh:
+            self.assertEqual(read(os.path.join(d, "rubric.md")), fh.read(),
+                             "the rubric copy is byte for byte the skill's rubric")
+
+
+class PinnedStateDir(TempDir):
+    """arena.json carries the run dir it belongs to in "dir". It is
+    engine-editable, so load_state fails closed unless that name really is the
+    run dir the file was loaded from: a moved or forged state can never
+    repoint the commands (and their containment checks) somewhere else."""
+
+    def test_next_prompts_collect_refuse_an_edited_dir(self):
+        d = os.path.join(self.tmp, "pin")
+        self.ok("init", "--agents", 2, "--seed", "1", "--task", "t", "--dir", d)
+        outside = os.path.join(self.tmp, "outside-run")
+        os.makedirs(outside)
+        # a decoy complete enough that prompts would really write its briefs
+        # there if the edited "dir" were followed
+        for name in ("task.md", "baseline.md", "rubric.md"):
+            if os.path.exists(os.path.join(d, name)):
+                shutil.copy(os.path.join(d, name), os.path.join(outside, name))
+        keep = sorted(os.listdir(outside))
+        st = load(d)
+        st["dir"] = outside
+        write(os.path.join(d, "arena.json"), json.dumps(st, indent=1) + "\n")
+        for sub in (["next"], ["next", "--json"], ["prompts", "spawn"], ["collect"]):
+            r = cli(*sub, "--dir", d)
+            self.assertEqual(r.returncode, 2, "%s: %s%s" % (sub, r.stdout, r.stderr))
+            self.assertIn("refusing", r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(outside)), keep,
+                         "the outside path got no new files or dirs")
+
+    def test_an_honest_dir_still_loads_and_is_the_verified_dir(self):
+        d = os.path.join(self.tmp, "honest")
+        self.ok("init", "--agents", 2, "--seed", "1", "--task", "t", "--dir", d)
+        st = B.load_state(B.build_parser().parse_args(["next", "--dir", d]))
+        self.assertEqual(st["dir"], os.path.realpath(d),
+                         "load_state hands every later check the verified dir")
+
+    def test_a_non_object_state_is_refused(self):
+        d = os.path.join(self.tmp, "list")
+        self.ok("init", "--agents", 2, "--seed", "1", "--task", "t", "--dir", d)
+        write(os.path.join(d, "arena.json"), "[1, 2]\n")
+        r = cli("next", "--dir", d)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+
 class MissingDirs(TempDir):
     """prompts vets the dirs its jobs write into; the vet must also create the
     dir itself (safe_target only makes the parent), so plain bracket.py use
@@ -1286,6 +1449,39 @@ class StrictLatest(TempDir):
         proj, run = self.seeded("s5")
         self.cwd(proj)
         self.assertEqual(B.run_dir_from(self.Args()), os.path.realpath(run))
+
+    def test_run_dir_from_refuses_latest_naming_a_symlink_with_a_trailing_slash(self):
+        proj, run = self.seeded("s7")
+        link = os.path.join(proj, ".arena", "run-link")
+        os.symlink(run, link)
+        write(os.path.join(proj, ".arena", "LATEST"), link + os.sep + "\n")
+        self.cwd(proj)
+        with self.assertRaises(B.ArenaError):
+            B.run_dir_from(self.Args())
+
+    def test_resolve_latest_fstats_the_opened_fd(self):
+        proj, run = self.seeded("s8")
+        latest = os.path.join(proj, ".arena", "LATEST")
+        decoy = os.path.join(self.tmp, "latest-decoy.txt")
+        write(decoy, run + "\n")                   # lone: what the gate expects to see
+        twin = os.path.join(self.tmp, "latest-twin.txt")
+        write(twin, run + "\n")
+        os.remove(latest)
+        os.link(twin, latest)                      # nlink 2: a planted hard link
+        self.cwd(proj)
+        real_lstat = os.lstat
+
+        def lying_lstat(p, *a, **k):
+            # the race: the pre-open gate sees an honest lone regular file,
+            # while the path that gets opened is the hard link
+            if os.path.abspath(p) == os.path.abspath(latest):
+                return real_lstat(decoy)
+            return real_lstat(p, *a, **k)
+
+        os.lstat = lying_lstat
+        self.addCleanup(setattr, os, "lstat", real_lstat)
+        with self.assertRaises(B.ArenaError):
+            B.resolve_latest()
 
     def test_winner_without_dir_refuses_a_forged_latest(self):
         proj, run = self.seeded("s6")

@@ -982,12 +982,27 @@ def resolve_latest():
         raise ArenaError("%s is not a lone regular file; refusing to follow it" % latest)
     try:
         fd = os.open(latest, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            d = fh.read().strip()
     except OSError as e:
         raise ArenaError("%s is not a lone regular file; refusing to follow it (%s)"
                          % (latest, e))
-    if os.path.islink(d):
+    try:
+        # the open fd is the truth, not the earlier lstat: a swap between the
+        # two (a hard link renamed over the pointer, a fifo, a directory) is
+        # refused here, on the fd itself
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ArenaError("%s is not a lone regular file; refusing to follow it" % latest)
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        try:                               # only while the fd is still ours
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    with fh:
+        d = fh.read().strip()
+    named = d.rstrip(os.sep)               # "<run>/" would defeat the islink check
+    if os.path.islink(named):
         raise ArenaError("%s names %s, itself a symlink; refusing to run there" % (latest, d))
     run_real = os.path.realpath(d)
     if not run_real.startswith(arena_real + os.sep):
@@ -1003,7 +1018,18 @@ def load_state(args):
         raise ArenaError("no %s in %s" % (STATE_FILE, d))
     # a control file, but a run-dir file all the same: read_output refuses a
     # planted symlink or hard link instead of following it
-    return json.loads(read_output(d, path))
+    state = json.loads(read_output(d, path))
+    if not isinstance(state, dict):
+        raise ArenaError("arena.json in %s is not a JSON object; refusing" % d)
+    # arena.json is engine-editable, and it carries the run dir every later
+    # containment check works from: it must name the very run dir it was loaded
+    # from. Fail closed on a moved or forged state, never act on it.
+    named = os.path.realpath(str(state.get("dir", "")))
+    if named != os.path.realpath(d):
+        raise ArenaError("arena.json in %s names dir %s, not this run dir; refusing "
+                         "to act on state that was moved or edited" % (d, state.get("dir")))
+    state["dir"] = named            # every containment check now uses the verified dir
+    return state
 
 
 # ---------------------------------------------------------------- safe writes
@@ -1107,14 +1133,20 @@ def read_output(run_dir, path, errors="strict"):
         if not (real == run or real.startswith(run + os.sep)):
             raise ArenaError("refusing to read %s: it resolves outside the run dir %s"
                              % (path, run_dir))
-        with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
-            return fh.read()
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors=errors)
     except BaseException:
+        # reached only while read_output still owns the fd: once fdopen has
+        # taken ownership, closing here would be a second close of a closed
+        # descriptor (EBADF at best, an unrelated fd at worst). The read
+        # below runs outside this handler, so a failing read closes the fd
+        # exactly once, through fh.
         try:
             os.close(fd)
         except OSError:
             pass
         raise
+    with fh:
+        return fh.read()
 
 
 def save_state(state):
@@ -1235,16 +1267,24 @@ def cmd_init(args):
     if os.path.exists(os.path.join(d, STATE_FILE)):
         raise ArenaError("%s already has an arena in it. Pick another --dir" % d)
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, "task.md"), "w", encoding="utf-8") as fh:
-        fh.write(task + "\n")
+    # Pin the run dir to its realpath before anything is stored: load_state
+    # later verifies state["dir"] against the realpath it resolves, so init
+    # must build every stored path (solutions, outputs, LATEST) from the same
+    # resolved form. Where the path crosses a symlink (macOS /var ->
+    # /private/var, a project reached through a link), abspath alone would
+    # store paths that no longer match after a reload.
+    d = os.path.realpath(d)
+    # Every file init creates goes through safe_target plus atomic_write, like
+    # every other write inside the run dir: a symlink planted at a future file
+    # (the dir may be an existing one) is refused, never followed, and a clean
+    # write lands as a whole file via os.replace.
+    atomic_write(safe_target(d, os.path.join(d, "task.md")), task + "\n")
     if baseline:
-        with open(os.path.join(d, "baseline.md"), "w", encoding="utf-8") as fh:
-            fh.write(baseline + "\n")
+        atomic_write(safe_target(d, os.path.join(d, "baseline.md")), baseline + "\n")
     # The run gets its own copy of the rubric: frozen for this run, and inside the
     # working directory, so judges can read it without a permission prompt each.
-    with open(RUBRIC_PATH, encoding="utf-8") as src, \
-            open(os.path.join(d, "rubric.md"), "w", encoding="utf-8") as dst:
-        dst.write(src.read())
+    with open(RUBRIC_PATH, encoding="utf-8") as src:
+        atomic_write(safe_target(d, os.path.join(d, "rubric.md")), src.read())
     state = new_state(n, seed, data, d, wave=args.wave, has_baseline=bool(baseline),
                       engines=engines, judge_engines=judge_engines, final_engine=args.final_engine,
                       families=families)
